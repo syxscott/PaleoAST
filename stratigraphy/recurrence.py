@@ -123,6 +123,7 @@ from dataclasses import dataclass
 
 import numpy as np
 import numpy.typing as npt
+from scipy.spatial.distance import cdist
 
 from config.i18n import _
 from utils.exceptions import ValidationError
@@ -318,7 +319,14 @@ def _validate_metric(metric: object) -> str:
 
 def _validate_theiler_window(theiler_window: object) -> int:
     """校验 Theiler 窗宽（非负整数）。"""
-    window = int(theiler_window)
+    try:
+        window = int(theiler_window)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValidationError(
+            _("theiler_window must be a non-negative integer"),
+            details={"theiler_window": theiler_window},
+            original_exception=exc,
+        ) from exc
     if window != theiler_window or window < 0:
         raise ValidationError(
             _("theiler_window must be a non-negative integer"),
@@ -329,7 +337,14 @@ def _validate_theiler_window(theiler_window: object) -> int:
 
 def _validate_min_line_length(min_line_length: object) -> int:
     """校验线结构的最小长度阈值 ``v_min``（正整数）。"""
-    threshold = int(min_line_length)
+    try:
+        threshold = int(min_line_length)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValidationError(
+            _("min_line_length must be a positive integer"),
+            details={"min_line_length": min_line_length},
+            original_exception=exc,
+        ) from exc
     if threshold != min_line_length or threshold < 1:
         raise ValidationError(
             _("min_line_length must be a positive integer"),
@@ -398,12 +413,10 @@ def _distance_matrix(trajectory: npt.NDArray, metric: str) -> npt.NDArray:
     ``4 x 10^6`` 个距离也只是几十 MB 的临时数组。
     """
     points = trajectory if trajectory.ndim == 2 else trajectory[:, None]
-    difference = points[:, None, :] - points[None, :, :]
-    if metric == "manhattan":
-        return np.abs(difference).sum(axis=-1)
-    if metric == "chebyshev":
-        return np.abs(difference).max(axis=-1)
-    return np.sqrt(np.square(difference).sum(axis=-1))
+    # ``cdist`` computes the N x N matrix without materialising the N x N x d
+    # broadcast temporary, which otherwise grows by another factor of d.
+    scipy_metric = "cityblock" if metric == "manhattan" else metric
+    return cdist(points, points, metric=scipy_metric)
 
 
 def _apply_theiler_window(matrix: npt.NDArray, theiler_window: int) -> npt.NDArray:

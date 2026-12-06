@@ -1450,20 +1450,21 @@ class _AnalysisTask(QRunnable):
                 result = self._work(reporter)
             else:
                 result = self._work()
-            self._signals.result_ready.emit(result)
-        except RuntimeError as e:
-            # The parent window was destroyed while this task was still
-            # running (closeEvent's drain gave up after its timeout), so the
-            # QObject bridge is gone and emitting raises. There is nothing to
-            # report to any more: swallow it instead of letting the exception
-            # escape the worker thread, which Qt turns into
-            # "QThread: Destroyed while thread is still running" -> abort.
-            logging.getLogger(__name__).debug("Discarding analysis result after teardown: %s", e)
         except Exception as e:
+            # Exceptions raised by the analysis itself -- including
+            # RuntimeError -- are business failures and must reach the UI.
             try:
                 self._signals.error_raised.emit(e)
             except RuntimeError:
                 logging.getLogger(__name__).debug("Discarding analysis error after teardown: %s", e)
+            return
+
+        try:
+            self._signals.result_ready.emit(result)
+        except RuntimeError as e:
+            # Only an emit after the QObject bridge was destroyed is
+            # swallowed here; the work() exception path above is separate.
+            logging.getLogger(__name__).debug("Discarding analysis result after teardown: %s", e)
 
 
 class MainWindow(QMainWindow):
@@ -4320,6 +4321,13 @@ class MainWindow(QMainWindow):
             "biplot_scale": biplot_scale,
             "min_variance": min_variance,
         }
+        # The sheet can be replaced while PCA runs in the worker pool. Keep
+        # the data and labels/groups that belong to this result instead of
+        # rereading whatever dataset happens to be current when the callback fires.
+        plot_labels, plot_groups, plot_group_names = self._get_plot_labels_and_groups()
+        plot_labels = plot_labels or []
+        matrix = self._state.data_matrix
+        plot_data = matrix.data.copy() if matrix is not None else None
 
         def _work():
             # Ask for enough components that the cumulative-variance threshold
@@ -4332,7 +4340,7 @@ class MainWindow(QMainWindow):
                 # engine can return enough to satisfy the cumulative
                 # variance threshold. The analyser trims internally.
                 requested = min(max(requested, 10), 50)
-            result = controller.run_pca(n_components=requested, method=method)
+            result = controller.run_pca(data=plot_data, n_components=requested, method=method)
             # The engine has no `min_variance` concept (verified: zero
             # references anywhere in stats/ or controllers/), so the threshold
             # has to be applied HERE, by trimming the returned spectrum.
@@ -4352,7 +4360,15 @@ class MainWindow(QMainWindow):
             return result
 
         def _done(result):
-            self._on_pca_result_ready(result, ctx, impute_missing=impute_missing, parallel=parallel)
+            self._on_pca_result_ready(
+                result,
+                ctx,
+                impute_missing=impute_missing,
+                parallel=parallel,
+                labels=plot_labels,
+                groups=plot_groups,
+                group_names=plot_group_names,
+            )
             if on_done is not None:
                 on_done(result)
 
@@ -4366,16 +4382,25 @@ class MainWindow(QMainWindow):
         self._run_analysis_async(_work, _done, _fail, _("PCA"))
 
     def _on_pca_result_ready(
-        self, result, ctx: dict | None = None, impute_missing: bool = False, parallel: bool = True
+        self,
+        result,
+        ctx: dict | None = None,
+        impute_missing: bool = False,
+        parallel: bool = True,
+        *,
+        labels: list[str] | None = None,
+        groups: list[int] | None = None,
+        group_names: list[str] | None = None,
     ) -> None:
         self._status_bar.setProgress(100, 100)
         ctx = ctx or {}
-        # Pull row labels / groups from the data matrix so the canvas
-        # uses ``Site_1`` rather than ``S1`` and groups actually colour
-        # the points.  Plot calls before this fix relied on the
-        # canvas's hasattr fallback, which masked every column as one
-        # bucket and made the legend read ``Group 0``.
-        labels, groups, group_names = self._get_plot_labels_and_groups()
+        # Prefer the snapshot captured when the task started. The fallback
+        # keeps direct callers and older tests working.
+        if labels is None:
+            labels, groups, group_names = self._get_plot_labels_and_groups()
+        else:
+            groups = [] if groups is None else groups
+            group_names = [] if group_names is None else group_names
         # If the user opted into biplot, draw the score plot with
         # loading vectors instead of the bare scatter.
         plot = InteractivePlotCanvas()

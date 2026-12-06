@@ -91,7 +91,7 @@ Obrochta 2016 的 MatCal）的**独立实现**。Acycle 以 GPL-3.0 发布，因
 曲线文件格式（IntCal/Marine/SHCal 的 ``.14c``）
 ----------------------------------------------
 * **逗号分隔**的纯文本，每行 5 列：
-  ``cal BP, 14C age, 14C error, Delta R, Delta R error``；
+  ``cal BP, 14C age, 14C error, Delta 14C, Delta 14C error``；
 * 表头 **11 行**（IntCal20 / Marine20 / SHCal20 / IntCal13 / … 的约定；
   IntCal98 / Marine98 的表头是 18 行，可用 ``header_lines`` 参数指定）；
 * 文件里的日历年龄由**老到新**排列，Acycle 用 ``flipud`` 把它翻成升序后再
@@ -379,13 +379,25 @@ def _prepare_curve(curve: object) -> tuple[npt.NDArray, npt.NDArray, npt.NDArray
     接受两种形式：
 
     * ``(n, 3)`` 的数组，列顺序为 ``[radiocarbon_age, calendar_age, sigma]``；
-    * 三个等长一维数组组成的元组/列表（:func:`read_calibration_curve` 的返回
-      值）。
+    * 三个等长一维数组组成的元组，或三个元素均为一维 ``ndarray`` 的列表
+      （:func:`read_calibration_curve` 的返回值）。三行行表请传 ``ndarray``
+      或其 ``.tolist()`` 结果，避免与三列数组形式歧义。
 
     Returns:
         tuple: ``(calendar_age, radiocarbon_age, sigma)``，均按日历年龄升序。
     """
-    if isinstance(curve, (tuple, list)) and len(curve) == 3 and all(np.ndim(item) == 1 for item in curve):
+    # A tuple is the documented ``(radiocarbon, calendar, sigma)`` form. A
+    # list is only treated that way when its items are arrays; a list of rows
+    # is the documented ``(n, 3)`` table form. Without the array check every
+    # three-row ``.tolist()`` table was silently transposed.
+    column_arrays = isinstance(curve, tuple) and len(curve) == 3 and all(np.ndim(item) == 1 for item in curve)
+    if (
+        isinstance(curve, list)
+        and len(curve) == 3
+        and all(isinstance(item, np.ndarray) and np.ndim(item) == 1 for item in curve)
+    ):
+        column_arrays = True
+    if column_arrays:
         try:
             array = np.column_stack([np.asarray(item, dtype=float) for item in curve])
         except (TypeError, ValueError) as exc:
@@ -591,7 +603,7 @@ def read_calibration_curve(
     """读取 IntCal 风格的 ``.14c`` 校准曲线文件。
 
     文件格式：逗号分隔的纯文本，每行 5 列
-    ``cal BP, 14C age, 14C error, Delta R, Delta R error``，前面有 11 行表头
+    ``cal BP, 14C age, 14C error, Delta 14C, Delta 14C error``，前面有 11 行表头
     （IntCal98 / Marine98 是 18 行）。文件里的日历年龄由老到新排列，本函数
     读入后**按日历年龄升序排序**，因此两种排列都能用。
 
@@ -658,7 +670,7 @@ def read_calibration_curve(
         )
 
     rows: list[list[float]] = []
-    delta_r_seen = 0.0
+    delta14c_seen = 0.0
     for raw in lines[header:]:
         line = raw.strip()
         if not line or line.startswith("#"):
@@ -687,9 +699,13 @@ def read_calibration_curve(
             ) from exc
         if len(fields) >= 4:
             try:
-                delta_r_seen = max(delta_r_seen, abs(float(fields[3])))
-            except ValueError:
-                delta_r_seen = 0.0
+                delta14c_seen = max(delta14c_seen, abs(float(fields[3])))
+            except ValueError as exc:
+                raise ValidationError(
+                    _("a calibration curve row has a non-numeric Delta 14C"),
+                    details={"path": str(file_path), "row": line},
+                    original_exception=exc,
+                ) from exc
         rows.append(values)
 
     if len(rows) < MIN_CURVE_POINTS:
@@ -720,9 +736,9 @@ def read_calibration_curve(
             details={"path": str(file_path)},
         )
 
-    if delta_r_seen > 0.0:
+    if delta14c_seen > 0.0:
         logger.warning(
-            "%s carries a non-zero Delta R column; it is ignored. The local offset "
+            "%s carries a non-zero Delta 14C column; it is ignored. The local offset "
             "must be passed as 'delta_r' to the calibration.",
             file_path.name,
         )
@@ -993,6 +1009,10 @@ class RadiocarbonCalibrationAnalyzer:
         lab_det: npt.NDArray,
         lab_err: npt.NDArray,
         curve_path: str,
+        *,
+        reservoir_age: float = 0.0,
+        delta_r: float = 0.0,
+        delta_r_sigma: float = 0.0,
     ) -> RadiocarbonCalibration:
         """校准表格里的一个 ¹⁴C 年龄。
 
@@ -1000,6 +1020,9 @@ class RadiocarbonCalibrationAnalyzer:
             lab_det: ¹⁴C 年龄（¹⁴C yr BP），表格的一列；取第一行。
             lab_err: 与 ``lab_det`` 等长的 1σ 误差列（¹⁴C yr）；取第一行。
             curve_path: 校准曲线文件的路径（IntCal 的 ``.14c``）。
+            reservoir_age: 水库年龄 ``R(t)``（¹⁴C yr），缺省 0。
+            delta_r: 局部储库偏移 ``ΔR``（¹⁴C yr），缺省 0。
+            delta_r_sigma: ``ΔR`` 的 1σ 不确定度（¹⁴C yr），缺省 0。
 
         Returns:
             RadiocarbonCalibration: 与直接调用 :func:`calibrate_radiocarbon`
@@ -1034,4 +1057,11 @@ class RadiocarbonCalibrationAnalyzer:
             )
 
         curve = read_calibration_curve(curve_path.strip())
-        return calibrate_radiocarbon(float(ages[0]), float(errors[0]), curve)
+        return calibrate_radiocarbon(
+            float(ages[0]),
+            float(errors[0]),
+            curve,
+            reservoir_age=reservoir_age,
+            delta_r=delta_r,
+            delta_r_sigma=delta_r_sigma,
+        )

@@ -89,7 +89,7 @@ from config.i18n import _
 from plugins.base import AnalysisResult, data_slot_name
 from plugins.catalog import BUILTIN_ANALYSES
 from plugins.registry import get_plugin_registry
-from utils.exceptions import PaleoASTError
+from utils.exceptions import PaleoASTError, ValidationError
 from utils.script_session import _format_result
 
 logger = logging.getLogger(__name__)
@@ -125,6 +125,23 @@ _UNSUPPORTED_HINTS = (
 # Bounds by name, for the integer parameters whose sensible range is not
 # derivable from the annotation alone. Without these a spin box defaults
 # to 0-99 and "n_permutations" would silently become 99.
+# Required integer parameters have no signature default. Starting them at
+# zero made several forms fail before the user changed anything. These are
+# conservative valid values; the analyzer still validates against the data.
+_REQUIRED_INT_DEFAULTS: dict[tuple[str, str], int] = {
+    ("fixed_count_summary", "window"): 5,
+    ("correlation_confidence_interval", "n"): 3,
+    ("cosine_taper", "length"): 2,
+    ("date_to_day_number", "year"): 2000,
+    ("date_to_day_number", "month"): 1,
+    ("date_to_day_number", "day"): 1,
+    ("detrend_polynomial_pp", "order"): 0,
+    ("find_n_peaks", "n"): 1,
+    ("moving_median", "window"): 3,
+    ("multitaper_taper_count", "n_samples"): 4,
+    ("moving_average_smooth", "span"): 3,
+}
+
 _INT_BOUNDS: dict[str, tuple[int, int, int]] = {
     "n_permutations": (1, 100000, 99),
     "permutations": (1, 100000, 999),
@@ -299,9 +316,16 @@ class ParameterSpec:
                 if not chunk:
                     continue
                 if "," not in chunk:
-                    raise ValueError(f"{chunk!r} is not 'x,y'")
+                    raise ValidationError(_("each point must be written as x,y"))
                 x_text, y_text = chunk.split(",", 1)
-                points.append((float(x_text), float(y_text)))
+                try:
+                    points.append((float(x_text), float(y_text)))
+                except ValueError as exc:
+                    raise ValidationError(
+                        _("point coordinates must be numbers"),
+                        details={"point": chunk},
+                        original_exception=exc,
+                    ) from exc
             if not points:
                 return None
             return points
@@ -470,7 +494,7 @@ def _build_specs(entry: Any, plugin: Any) -> list[ParameterSpec]:
             # The sheet used to go whole into the first slot, which made
             # a two-column sheet arrive as "the time axis was the whole
             # table and the values were never passed".
-            spec = ParameterSpec(name=name, kind="array", default=0)
+            spec = ParameterSpec(name=name, kind="array", default=param.default)
             spec.column = slots.index(name)
             specs.append(spec)
             continue
@@ -725,6 +749,14 @@ class AnalysisRunnerDialog(QDialog):
             low, high, step = _INT_BOUNDS.get(spec.name, (0, 100000, 1))
             required = spec.default is inspect.Parameter.empty
             default = spec.default if _is_number(spec.default) else None
+            if required and default is None:
+                default = _REQUIRED_INT_DEFAULTS.get((self._entry.name, spec.name))
+            if required and default is None and self._entry.name == "pad_series" and spec.name == "length":
+                sheet = self._current_data()
+                if sheet is not None:
+                    default = max(int(np.asarray(sheet).shape[0]), 2)
+            if required and default is None:
+                default = max(low, 1)
             low, high = _widen_to_default(low, high, default)
             box = QSpinBox()
             box.setRange(low, high)
@@ -973,13 +1005,18 @@ class AnalysisRunnerDialog(QDialog):
                 continue
             try:
                 value = spec.value()
-            except (ValueError, TypeError) as exc:
+            except (ValueError, TypeError, PaleoASTError) as exc:
                 self._output.setPlainText(_("Could not read {0}: {1}").format(spec.name, exc))
                 return
             if spec.kind == "array":
                 if value is None:
-                    # The user left the column unset: the analyzer's own
-                    # default decides.
+                    if spec.default is inspect.Parameter.empty:
+                        self._output.setPlainText(
+                            _("Could not read {0}: {1}").format(spec.name, _("this field is required"))
+                        )
+                        return
+                    # The user left an optional column unset: the analyzer's
+                    # own default decides.
                     continue
                 column = self._column_of(sheet, value, spec.name)
                 if column is None:
@@ -997,7 +1034,11 @@ class AnalysisRunnerDialog(QDialog):
 
         self._output.setPlainText(_("Running {0} ...").format(self._entry.name))
         try:
-            outcome = plugin.analyze(slot_values if slot_values else sheet, **kwargs)
+            # A declared-slot analysis must receive the slot mapping even when
+            # every optional slot is unset. Passing the raw sheet in that case
+            # makes the plugin demand all declared columns again.
+            data = slot_values if getattr(self._entry, "data_slots", None) is not None else sheet
+            outcome = plugin.analyze(data, **kwargs)
         except PaleoASTError as exc:
             # The project's own errors say what went wrong, in the
             # project's voice. A Python traceback in the output pane was

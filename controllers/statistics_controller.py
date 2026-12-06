@@ -175,7 +175,13 @@ class StatisticsController:
                 f"run_pca called with data shape={data.shape}, n_components={n_components}, method='{method}'"
             )
             result = self._pca_analyzer.analyze(data, n_components, method)
-            self._state.cache_result("pca_result", result)
+            # The dataset may have been replaced while the worker was running.
+            # Recheck under the state lock so the result cannot be cached into
+            # a different dataset between the check and the cache write.
+            with self._state.write_lock():
+                matrix = self._state.data_matrix
+                if matrix is not None and np.array_equal(data, matrix.data, equal_nan=True):
+                    self._state.cache_result("pca_result", result)
             self._logger.info(f"PCA completed: variance explained={result.explained_variance}")
             return result
 

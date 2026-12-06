@@ -1169,7 +1169,7 @@ class ScientificSpreadsheet(QWidget):
         self._state.set_data_matrix(
             DataMatrix(data=self._data, row_labels=self._row_labels, col_labels=self._col_labels),
             _record_undo=False,
-            _reset_metadata=False,
+            _reset_metadata=True,
         )
         self.dataChanged.emit()
 

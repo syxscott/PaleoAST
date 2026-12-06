@@ -1259,6 +1259,8 @@ TRANSLATIONS = {
     "EFA: {0} harmonics, {1} points": "EFA: {0} harmonics, {1} points",
     "Need at least 6 columns (x1..xN, y1..yN with N≥3). Got {0} columns.": "Need at least 6 columns (x1..xN, y1..yN with N≥3). Got {0} columns.",
     "Column count must be even (equal x and y coordinates). Got {0}.": "Column count must be even (equal x and y coordinates). Got {0}.",
+    "each point must be written as x,y": "each point must be written as x,y",
+    "point coordinates must be numbers": "point coordinates must be numbers",
     "Abundance matrix contains NaN/Inf. Please clean or impute the data before running CA.": "Abundance matrix contains NaN/Inf. Please clean or impute the data before running CA.",
     "Heights must be strictly monotonic. Please sort the rows by stratigraphic height first.": "Heights must be strictly monotonic. Please sort the rows by stratigraphic height first.",
     "Stratigraphic height": "Stratigraphic height",
@@ -1559,4 +1561,9 @@ TRANSLATIONS = {
     "Eccentricity: {0:.6f} to {1:.6f}": "Eccentricity: {0:.6f} to {1:.6f}",
     "Precession constant: {0:.5f} to {1:.5f} arcsec/yr": "Precession constant: {0:.5f} to {1:.5f} arcsec/yr",
     "{0}: {1} -> {2:.4f} to {3:.4f} kyr ({4:.6f} to {5:.6f} arcsec/yr)": "{0}: {1} -> {2:.4f} to {3:.4f} kyr ({4:.6f} to {5:.6f} arcsec/yr)",
+    "a calibration curve row has a non-numeric Delta 14C": "a calibration curve row has a non-numeric Delta 14C",
+    "Extrapolated depth points: {0}": "Extrapolated depth points: {0}",
+    "n_windows cannot exceed the number of distinct window starts": "n_windows cannot exceed the number of distinct window starts",
+    "theiler_window must be a non-negative integer": "theiler_window must be a non-negative integer",
+    "min_line_length must be a positive integer": "min_line_length must be a positive integer",
 }

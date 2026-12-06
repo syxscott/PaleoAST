@@ -571,6 +571,11 @@ def spectral_moments(
 # =============================================================================
 
 
+def _round_half_up(value: float) -> int:
+    """Round a non-negative value with halves away from zero."""
+    return int(np.floor(value + 0.5))
+
+
 def _resolve_window_points(
     times: npt.NDArray,
     window: int | float | None,
@@ -606,7 +611,7 @@ def _resolve_window_points(
                 _("window_duration exceeds the length of the record"),
                 details={"window_duration": duration, "record_span": span},
             )
-        points = round(duration / spacing) + 1
+        points = _round_half_up(duration / spacing) + 1
     elif isinstance(window, (int, np.integer)) and not isinstance(window, bool):
         points = int(window)
         if points != window:
@@ -633,7 +638,7 @@ def _resolve_window_points(
                 _("window exceeds the length of the record"),
                 details={"window": duration, "record_span": span},
             )
-        points = round(duration / spacing) + 1
+        points = _round_half_up(duration / spacing) + 1
 
     if points < MIN_WINDOW_POINTS:
         raise ValidationError(
@@ -676,7 +681,7 @@ def _resolve_step_points(
                 details={"step_duration": duration, "record_span": span},
             )
         spacing = span / max(times.size - 1, 1)
-        return max(round(duration / spacing), 1)
+        return max(_round_half_up(duration / spacing), 1)
 
     points = int(step) if step is not None else 0
     if points != step:
@@ -697,7 +702,7 @@ def _even_window_layout(n_points: int, n_windows: int, overlap: float) -> tuple[
 
     约定与仓库其它滑窗模块一致：``n_windows`` 个窗几乎铺满记录，于是窗长约为
     ``n / (n_windows - (n_windows - 1) · overlap)``，步长是 ``窗长 · (1 - overlap)``。
-    取整之后由调用方保证窗口**恰好**是 ``n_windows`` 个（多出来的会被丢掉）。
+    取整之后由调用方生成 ``n_windows`` 个严格递增的唯一起点。
     """
     denominator = n_windows - (n_windows - 1) * overlap
     if denominator <= 0.0:
@@ -705,8 +710,8 @@ def _even_window_layout(n_points: int, n_windows: int, overlap: float) -> tuple[
             _("the requested number of windows and overlap cannot tile the record"),
             details={"n_windows": n_windows, "overlap": overlap},
         )
-    length = round(n_points / denominator)
-    stride = max(round(length * (1.0 - overlap)), 1)
+    length = _round_half_up(n_points / denominator)
+    stride = max(_round_half_up(length * (1.0 - overlap)), 1)
     return length, stride
 
 
@@ -855,8 +860,15 @@ def sliding_spectral_moments(
 
     n_starts = times.size - window_points + 1
     if n_windows is not None:
-        # 恰好 n_windows 个窗：起点等距铺开，最后一个窗被夹到记录内部。
-        window_starts = [min(index * step_points, times.size - window_points) for index in range(n_windows)]
+        if windows_wanted > n_starts:
+            raise ValidationError(
+                _("n_windows cannot exceed the number of distinct window starts"),
+                details={"n_windows": windows_wanted, "available_starts": n_starts},
+            )
+        # 恰好 n_windows 个窗：在全部合法起点上等距取整数，避免末窗被
+        # 反复夹持到同一个位置。校验已把整数浮点归一化，这里必须使用
+        # windows_wanted，否则 np.linspace 会因 num 为 float 而崩溃。
+        window_starts = np.linspace(0, n_starts - 1, windows_wanted, dtype=int)
     else:
         window_starts = list(range(0, n_starts, step_points))
     for start in window_starts:

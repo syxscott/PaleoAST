@@ -15,7 +15,7 @@ analyses:            215
   compared with R:    29  (13%)   EXACT -- declared per file
   golden reference:   94  (44%)   inferred
   property test:      43  (20%)   inferred
-  unit test:         133  (62%)   inferred
+  unit test:         135  (63%)   inferred
   no test at all:      0  (0%)   inferred
   R + (gold|prop):    19  (9%)
   UNIT TEST ONLY:     71  (33%)   <- the gap (lower bound)
@@ -200,7 +200,7 @@ univariate              16   16       0
 | `evolutionary_rho1` | time-series | `stratigraphy.evolutionary_rho` |  | x |  | x |
 | `robust_lomb_scargle` | time-series | `stratigraphy.robust_lomb` |  | x |  | x |
 | `recurrence_plot` | time-series | `stratigraphy.recurrence` |  | x |  | x |
-| `age_depth_uncertainty` | stratigraphy | `stratigraphy.age_depth_uncertainty` |  | x |  |  |
+| `age_depth_uncertainty` | stratigraphy | `stratigraphy.age_depth_uncertainty` |  | x |  | x |
 | `coco_spearman` | stratigraphy | `stratigraphy.coco_variants` |  | x |  |  |
 | `correlation_confidence_interval` | stratigraphy | `stratigraphy.coco_variants` |  | x |  |  |
 | `ecoco_row_summary` | stratigraphy | `stratigraphy.coco_variants` |  | x |  |  |
@@ -247,7 +247,7 @@ univariate              16   16       0
 | `circular_spectrum` | time-series | `stratigraphy.circular_spectrum` |  | x |  |  |
 | `dynot` | stratigraphy | `stratigraphy.dynot` |  | x |  |  |
 | `rho1_sedimentation_ratio` | stratigraphy | `stratigraphy.dynot` |  | x |  |  |
-| `lod_dimension` | stratigraphy | `stratigraphy.lod` |  | x |  |  |
+| `lod_dimension` | stratigraphy | `stratigraphy.lod` |  | x |  | x |
 | `lr04_stack` | stratigraphy | `stratigraphy.lr04` |  | x |  |  |
 | `optimal_span_smooth` | time-series | `stratigraphy.smoothing` |  | x |  |  |
 | `moving_average_smooth` | time-series | `stratigraphy.smoothing` |  | x |  |  |

@@ -108,7 +108,7 @@ version: 1.0.0
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 import numpy.typing as npt
@@ -218,6 +218,9 @@ class AgeDepthUncertaintyResult:
             ``(n_depth, n_accepted)``；每一列是一次模拟。
         n_simulations: 请求的蒙特卡洛次数。
         n_accepted: 通过倒转剔除后剩余的模拟数（每一次模拟给出一条曲线）。
+        is_extrapolated: 与 ``depths`` 同形的布尔数组，标记位于输入深度范围之外、
+            由锚点外推得到的点。为保持旧构造调用兼容，手工构造时省略该字段
+            会得到空数组。
     """
 
     depths: npt.NDArray
@@ -231,6 +234,7 @@ class AgeDepthUncertaintyResult:
     age_samples: npt.NDArray
     n_simulations: int
     n_accepted: int
+    is_extrapolated: npt.NDArray = field(default_factory=lambda: np.empty(0, dtype=bool))
 
     def summary(self) -> str:
         """生成结果摘要文本。"""
@@ -241,6 +245,8 @@ class AgeDepthUncertaintyResult:
             _("Simulations: {0}").format(self.n_simulations),
             _("Accepted simulations: {0}").format(self.n_accepted),
         ]
+        if bool(np.any(self.is_extrapolated)):
+            lines.append(_("Extrapolated depth points: {0}").format(int(np.count_nonzero(self.is_extrapolated))))
         if self.depths.size:
             lines.append(
                 _("Median age range: {0} to {1}").format(
@@ -475,8 +481,11 @@ def _bootstrap_masks(
     本轮不用——语义上就是**随机丢点**，而不是有放回重抽。
     """
     masks = np.zeros((n_simulations, n_anchors), dtype=bool)
-    drop_count = int(np.floor(bootpc * pool.size + 0.5))
-    if drop_count <= 0 or pool.size <= drop_count:
+    # ``bootpc`` is strictly below one, but rounding can still produce
+    # ``pool.size``. Dropping every anchor would make the simulation useless;
+    # clamp to all-but-one instead of silently disabling bootstrap.
+    drop_count = min(int(np.floor(bootpc * pool.size + 0.5)), max(pool.size - 1, 0))
+    if drop_count <= 0:
         return masks
     noise = rng.random((n_simulations, pool.size))
     chosen = np.argpartition(noise, drop_count - 1, axis=1)[:, :drop_count]
@@ -851,6 +860,10 @@ def undatable_age_depth_model(
             _("depths must contain strictly increasing values"),
             details={"n_points": int(depth_array.size)},
         )
+    if np.any(np.diff(age_array) <= 0.0):
+        logger.warning(
+            "age-depth: input ages are not strictly increasing; reversed anchors will be removed during simulation"
+        )
     sigma_array = _validate_uncertainties(age_uncertainties, depth_array.size)
     simulations = _validate_simulation_count(nsim)
     bootstrap_fraction = _validate_bootpc(bootpc)
@@ -929,6 +942,8 @@ def undatable_age_depth_model(
         final_grid.size,
     )
 
+    is_extrapolated = (final_grid < depth_array[0]) | (final_grid > depth_array[-1])
+
     return AgeDepthUncertaintyResult(
         depths=final_grid,
         age_depth_percentiles=final_percentiles,
@@ -941,4 +956,5 @@ def undatable_age_depth_model(
         age_samples=final_samples,
         n_simulations=simulations,
         n_accepted=int(final_samples.shape[1]),
+        is_extrapolated=is_extrapolated,
     )

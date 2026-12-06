@@ -1327,8 +1327,22 @@ class DesignTestAnalyzer:
             ss_raters = float(n_targets * np.sum((col_means - grand) ** 2))
             ss_total = float(np.sum((matrix - grand) ** 2))
             df_error = (n_targets - 1) * (n_raters - 1)
-            ss_error = ss_total - ss_targets - ss_raters
-            if ss_error < 0 and ss_error > -1e-9 * max(ss_total, 1.0):
+            # Compute the residual directly instead of subtracting three
+            # nearly equal sums of squares; the subtraction can leave a
+            # spurious negative residual for an otherwise zero-error table.
+            residuals = matrix - row_means[:, None] - col_means[None, :] + grand
+            ss_error = float(np.sum(residuals**2))
+            # Equivalent mean calculations can differ by a few ulps when
+            # rows are identical. Keep the tolerance relative to the total sum
+            # of squares so rescaling cannot turn a genuine residual into zero.
+            # Numerically negligible target/rater effects are zero too; otherwise
+            # a one-ulp difference can change an undefined 0/0 into ICC = 1.
+            ss_tolerance = 32 * np.finfo(float).eps * ss_total
+            if abs(ss_targets) <= ss_tolerance:
+                ss_targets = 0.0
+            if abs(ss_raters) <= ss_tolerance:
+                ss_raters = 0.0
+            if abs(ss_error) <= ss_tolerance:
                 ss_error = 0.0
             ms_targets = ss_targets / (n_targets - 1)
             ms_raters = ss_raters / (n_raters - 1)

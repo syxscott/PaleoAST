@@ -1221,6 +1221,8 @@ TRANSLATIONS = {
     "EFA: {0} harmonics, {1} points": "EFA：{0} 个谐波，{1} 个点",
     "Need at least 6 columns (x1..xN, y1..yN with N≥3). Got {0} columns.": "至少需要 6 列（x1..xN、y1..yN，N≥3）。实际有 {0} 列。",
     "Column count must be even (equal x and y coordinates). Got {0}.": "列数必须为偶数（x 与 y 坐标数量相等）。实际为 {0}。",
+    "each point must be written as x,y": "每个点必须写成 x,y",
+    "point coordinates must be numbers": "点的坐标必须是数值",
     "Abundance matrix contains NaN/Inf. Please clean or impute the data before running CA.": "丰度矩阵中含有 NaN/Inf。请先清理或填补数据再运行 CA。",
     "Heights must be strictly monotonic. Please sort the rows by stratigraphic height first.": "层位高度必须严格单调。请先按层位高度对各行排序。",
     "Stratigraphic height": "层位高度",
@@ -1521,4 +1523,9 @@ TRANSLATIONS = {
     "Eccentricity: {0:.6f} to {1:.6f}": "偏心率：{0:.6f} 至 {1:.6f}",
     "Precession constant: {0:.5f} to {1:.5f} arcsec/yr": "岁差常数：{0:.5f} 至 {1:.5f} 角秒/年",
     "{0}: {1} -> {2:.4f} to {3:.4f} kyr ({4:.6f} to {5:.6f} arcsec/yr)": "{0}：{1} -> {2:.4f} 至 {3:.4f} kyr（{4:.6f} 至 {5:.6f} 角秒/年）",
+    "a calibration curve row has a non-numeric Delta 14C": "校准曲线某行的 Delta 14C 不是数值",
+    "Extrapolated depth points: {0}": "外推深度点数：{0}",
+    "n_windows cannot exceed the number of distinct window starts": "n_windows 不能超过可用窗口起点数",
+    "theiler_window must be a non-negative integer": "theiler_window 必须是非负整数",
+    "min_line_length must be a positive integer": "min_line_length 必须是正整数",
 }

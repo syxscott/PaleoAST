@@ -2360,6 +2360,10 @@ class InteractivePlotCanvas(QWidget):
                 labels = [f"S{i + 1}" for i in range(n)]
         if isinstance(labels, np.ndarray):
             labels = [str(x) for x in labels.tolist()]
+        if n is not None and len(labels) != n:
+            # A stale dataset must not make annotation index past the label
+            # list. Fall back to deterministic synthetic names.
+            labels = [f"S{i + 1}" for i in range(n)]
 
         if groups is None:
             raw_groups = getattr(result, "groups", None)
