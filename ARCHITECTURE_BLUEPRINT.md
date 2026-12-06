@@ -16,7 +16,7 @@ PaleoAST (Paleontological Advanced Statistical Toolkit) 是一款专为古生物
 | 图论分析 | NetworkX | 生物地层学图论算法 |
 | 数据可视化 | Matplotlib | 出版级图表渲染 |
 | 交互图表 | mplcursors / HoverTool | 数据点悬停交互 |
-| 编程语言 | Python 3.10+ | 严格类型提示与数据类 |
+| 编程语言 | Python 3.11+ | 严格类型提示与数据类 |
 
 ---
 

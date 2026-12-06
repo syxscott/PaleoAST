@@ -145,8 +145,8 @@ def declared_packages() -> list[str]:
     is the source of truth, and reading it here means the two cannot
     drift apart again.
 
-    The project supports Python 3.10, which has no ``tomllib``, so the
-    one list is read with a regex over the ``include = [...]`` block.
+    Keep this parser dependency-free so packaging can run under any build
+    Python; the one list is read with a regex over the ``include = [...]`` block.
     That block is a flat list of quoted strings, so this is safe; if the
     format ever changes, the parse fails loudly rather than quietly
     producing a short list.

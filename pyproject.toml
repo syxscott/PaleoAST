@@ -8,7 +8,7 @@ version = "1.1.2"
 description = "Paleontological Advanced Statistical Toolkit - Professional desktop application for paleontological data analysis"
 readme = "README.md"
 license = {text = "MIT"}
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 authors = [
     {name = "PaleoAST Development Team"},
 ]
@@ -17,7 +17,6 @@ classifiers = [
     "Intended Audience :: Science/Research",
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
@@ -160,7 +159,7 @@ exclude = [
 # Ruff - Code Linting & Formatting
 # =============================================================================
 [tool.ruff]
-target-version = "py310"
+target-version = "py311"
 line-length = 120
 
 [tool.ruff.lint]
@@ -219,7 +218,7 @@ known-first-party = [
 # Mypy - Static Type Checking
 # =============================================================================
 [tool.mypy]
-# CI typecheck 作业运行在 Python 3.12; 3.10 目标下 numpy 新版 stubs
+# CI typecheck 作业运行在 Python 3.12; 3.11 目标下 numpy 新版 stubs
 # 的 PEP 695 `type` 语句会报语法错误 (mypy: numpy/__init__.pyi syntax error)
 python_version = "3.12"
 warn_return_any = false

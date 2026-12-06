@@ -62,7 +62,7 @@ import logging
 import os
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from config import APP_VERSION
@@ -391,7 +391,7 @@ def save_robot(steps: Sequence[RobotStep], path: str) -> str:
         "format": ROBOT_FORMAT,
         "name": os.path.splitext(os.path.basename(path))[0],
         "steps": [_step_payload(step) for step in recipe],
-        "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "created_at": datetime.now(UTC).isoformat(timespec="seconds"),
         "app_version": APP_VERSION,
     }
     try:

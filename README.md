@@ -5,7 +5,7 @@
 ### Paleontological Advanced Statistical Toolkit / 古生物学高级统计分析工具包
 
 ![Version](https://img.shields.io/badge/version-1.1.0-blue)
-![Python](https://img.shields.io/badge/python-3.10%2B-green)
+![Python](https://img.shields.io/badge/python-3.11%2B-green)
 ![GUI](https://img.shields.io/badge/GUI-PyQt6-orange)
 ![License](https://img.shields.io/badge/license-MIT-yellow)
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)
@@ -105,7 +105,7 @@
 
 ### Prerequisites / 环境要求
 
-- **Python** 3.10 或更高版本
+- **Python** 3.11 或更高版本
 - **操作系统** Windows 10+, macOS 12+, Ubuntu 20.04+
 
 ### Step 1: Clone the repository / 克隆仓库

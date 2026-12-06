@@ -19,14 +19,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   majors are ignored, and so is `ruff`, whose pin in `pyproject.toml` and in
   `.github/workflows/ci.yml` is deliberate -- the formatter gate must not
   move when ruff publishes a release.
-  Turning the alerts on surfaced ten live advisories -- `certifi` (critical,
-  fixed in 2026.10.18) and `Pillow` (critical and high, fixed in 13.0.0),
-  both of which live in the dependency graph rather than in the declared
-  requirements.  The `Pillow` one cannot be fixed by the bot while
-  `requires-python` is `>=3.10`: the fix (13.0.0) asks for Python 3.11, so
-  the newest release resolvable on 3.10 is 12.3.0 and Dependabot reports
-  `security_update_not_possible`.  The same ceiling is what caps the
-  automatic numpy bump at 2.2.6, because numpy 2.3.0 already requires 3.11.
+  Turning the alerts on surfaced 46 live advisories in the dependency
+  graph: 43 for `Pillow` 12.3.0 and 3 for `urllib3` 2.7.0.  `Pillow` is
+  upgraded to 13.0.0 and `urllib3` to 2.8.0 in `uv.lock`.  Because the
+  fixed Pillow release requires Python 3.11, the project floor is raised
+  from 3.10 to 3.11 and the CI matrix drops 3.10; this removes the last
+  resolvable vulnerable Pillow version instead of leaving a `security_update_not_possible`
+  alert.  The lock refresh also aligns `statsmodels` with the existing
+  `>=0.15.0` requirement.
 - **Fifty more analyses from the Acycle family** (`stratigraphy/`, `stats/`),
   taking the catalogue from 165 analyses to 215.  They came out of a
   line-by-line audit of all 335 of Acycle's `.m` files, which found that
