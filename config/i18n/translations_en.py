@@ -5,6 +5,34 @@ Reference/default language. Keys = English text used in source code.
 """
 
 TRANSLATIONS = {
+    # Agent integration
+    "Agent Patch Preview": "Agent Patch Preview",
+    "Agent Data Export": "Agent Data Export",
+    "The exported project includes the current matrix, metadata, cached results, and project files. An Agent may send this data to its model provider. Continue?": "The exported project includes the current matrix, metadata, cached results, and project files. An Agent may send this data to its model provider. Continue?",
+    "Warnings": "Warnings",
+    "Rollback Agent Patch": "Rollback Agent Patch",
+    "Rollback Agent Patch...": "Rollback Agent Patch...",
+    "Restore the project state from before patch {0}?": "Restore the project state from before patch {0}?",
+    "Patch Rolled Back": "Patch Rolled Back",
+    "Patch: {0}": "Patch: {0}",
+    "Operation": "Operation",
+    "Path": "Path",
+    "SHA-256": "SHA-256",
+    "Apply Patch": "Apply Patch",
+    "Export Agent Project": "Export Agent Project",
+    "Export Agent Project...": "Export Agent Project...",
+    "Preview Agent Patch": "Preview Agent Patch",
+    "Preview Agent Patch...": "Preview Agent Patch...",
+    "Agent Project Exported": "Agent Project Exported",
+    "Agent Project Error": "Agent Project Error",
+    "Agent Bridge is unavailable.": "Agent Bridge is unavailable.",
+    "Patch Apply Failed": "Patch Apply Failed",
+    "JSON Files (*.json)": "JSON Files (*.json)",
+    "No project is bound to the GUI Bridge": "No project is bound to the GUI Bridge",
+    "Selected JSON must resolve to the bound project's patches/<patch_id>.json file.": "Selected JSON must resolve to the bound project's patches/<patch_id>.json file.",
+    "The selected patch JSON does not exist.": "The selected patch JSON does not exist.",
+    "Agent request failed.": "Agent request failed.",
+    "Unexpected Agent UI error": "Unexpected Agent UI error",
     # =========================================================================
     # Main Window (views/ui_main_window.py)
     # =========================================================================

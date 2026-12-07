@@ -1076,3 +1076,324 @@ def test_drain_thread_pool_returns_bool(main_window):
 
     main_window._thread_pool.waitForDone = MagicMock(return_value=False)
     assert main_window._drain_thread_pool() is False
+
+
+# ---------------------------------------------------------------------------
+# Task 12: Agent project export, patch approval, and lifecycle wiring
+# ---------------------------------------------------------------------------
+
+
+def test_agent_project_update_reloads_state_and_cache(main_window):
+    from models.data_matrix import DataMatrix
+
+    matrix = DataMatrix([[9.0, 8.0], [7.0, 6.0]], col_labels=["x", "y"])
+    results = {"agent_run_001": {"run_id": "agent_run_001", "status": "succeeded"}}
+
+    main_window._on_agent_project_updated(matrix, results)
+
+    assert main_window._state.data_matrix.data.tolist() == [[9.0, 8.0], [7.0, 6.0]]
+    assert main_window._state.get_cached_result("agent_run_001") == results["agent_run_001"]
+
+
+def test_state_manager_snapshot_and_restore_cache(main_window):
+    state = main_window._state
+    state.clear_cache()
+    state.cache_result("kept", {"value": 1})
+
+    snapshot = state.snapshot_cache()
+    restore_values = dict(snapshot)
+    snapshot["injected"] = {"value": 2}
+    assert state.get_cached_result("injected") is None
+
+    state.cache_result("stale", {"value": 3})
+    state.restore_cache(restore_values)
+
+    assert state.snapshot_cache() == {"kept": {"value": 1}}
+    assert state.get_cached_result("stale") is None
+
+
+def test_agent_bridge_listen_failure_disables_actions(main_window, monkeypatch, caplog):
+    from paleoast_agent.errors import AgentError
+    from views import agent_bridge
+
+    class FailingBridge:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            raise AgentError("bridge_listen_failed", "loopback unavailable")
+
+    main_window._export_agent_action = MagicMock()
+    main_window._preview_agent_action = MagicMock()
+    main_window._rollback_agent_action = MagicMock()
+    monkeypatch.setattr(agent_bridge, "AgentBridgeServer", FailingBridge)
+
+    assert main_window._start_agent_bridge() is False
+    assert main_window._agent_bridge is None
+    for action in (
+        main_window._export_agent_action,
+        main_window._preview_agent_action,
+        main_window._rollback_agent_action,
+    ):
+        action.setEnabled.assert_called_once_with(False)
+    assert "bridge_listen_failed" in caplog.text
+
+
+def test_agent_actions_remain_disabled_after_data_change(main_window):
+    from models.data_matrix import DataMatrix
+
+    actions = [MagicMock(), MagicMock(), MagicMock()]
+    main_window._export_agent_action, main_window._preview_agent_action, main_window._rollback_agent_action = actions
+    main_window._data_actions = [main_window._export_agent_action]
+    main_window._data_buttons = []
+    main_window._agent_bridge = None
+    main_window._state.set_data_matrix(DataMatrix([[1.0]], col_labels=["x"]), mark_modified=False)
+
+    main_window._update_ui_state()
+
+    for action in actions:
+        action.setEnabled.assert_called_with(False)
+
+
+def test_agent_export_requires_explicit_egress_confirmation(main_window, monkeypatch, tmp_path):
+    from pathlib import Path
+
+    from PyQt6.QtWidgets import QFileDialog, QMessageBox
+
+    bridge = MagicMock()
+    bridge.export_project.return_value = {"project_root": str(tmp_path)}
+    main_window._agent_bridge = bridge
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *args, **kwargs: str(tmp_path))
+    question = MagicMock(return_value=QMessageBox.StandardButton.No)
+    monkeypatch.setattr(QMessageBox, "question", question)
+    monkeypatch.setattr(QMessageBox, "information", MagicMock())
+
+    main_window._export_agent_project()
+
+    bridge.export_project.assert_not_called()
+    assert question.call_args.args[4] == QMessageBox.StandardButton.No
+
+    question.return_value = QMessageBox.StandardButton.Yes
+    main_window._export_agent_project()
+
+    bridge.export_project.assert_called_once_with(Path(tmp_path))
+
+
+@pytest.mark.parametrize("method_name", ["_preview_agent_patch", "_rollback_agent_patch"])
+def test_agent_patch_selection_rejects_file_outside_bound_project(main_window, monkeypatch, tmp_path, method_name):
+    from PyQt6.QtWidgets import QFileDialog, QMessageBox
+
+    project_root = tmp_path / "project"
+    patch_path = project_root / "patches" / "agent_001.json"
+    patch_path.parent.mkdir(parents=True)
+    patch_path.write_text("{}", encoding="utf-8")
+    outside = tmp_path / "agent_001.json"
+    outside.write_text("{}", encoding="utf-8")
+
+    bridge = MagicMock()
+    bridge._project_root = project_root
+    bridge.token = "token"
+    main_window._agent_bridge = bridge
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *args, **kwargs: (str(outside), ""))
+    critical = MagicMock()
+    monkeypatch.setattr(QMessageBox, "critical", critical)
+
+    getattr(main_window, method_name)()
+
+    bridge._handle_request.assert_not_called()
+    critical.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("method_name", "request_method"),
+    [
+        ("_preview_agent_patch", "request_apply_patch"),
+        ("_rollback_agent_patch", "request_rollback_patch"),
+    ],
+)
+def test_agent_patch_selection_requests_bound_patch(main_window, monkeypatch, tmp_path, method_name, request_method):
+    from PyQt6.QtWidgets import QFileDialog
+
+    project_root = tmp_path / "project"
+    patch_path = project_root / "patches" / "agent_001.json"
+    patch_path.parent.mkdir(parents=True)
+    patch_path.write_text("{}", encoding="utf-8")
+
+    bridge = MagicMock()
+    bridge._project_root = project_root
+    bridge.token = "token"
+    bridge._handle_request.return_value = {"ok": True, "result": {"approval_id": "approval-1"}}
+    main_window._agent_bridge = bridge
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *args, **kwargs: (str(patch_path), ""))
+
+    getattr(main_window, method_name)()
+
+    bridge._handle_request.assert_called_once_with(
+        {
+            "token": "token",
+            "method": request_method,
+            "params": {"patch_id": "agent_001"},
+        }
+    )
+
+
+def _install_fake_agent_dialog(monkeypatch, *, click_apply):
+    from PyQt6.QtWidgets import QDialog, QPushButton
+
+    from views import agent_dialogs
+
+    created = []
+
+    class FakeDialog:
+        def __init__(self, preview, parent=None):
+            self.preview = preview
+            self._apply_button = QPushButton()
+            self._result = QDialog.DialogCode.Rejected
+            self.click_apply = click_apply
+            created.append(self)
+
+        def exec(self):
+            if self.click_apply:
+                self._apply_button.click()
+            return self._result
+
+        def accept(self):
+            self._result = QDialog.DialogCode.Accepted
+
+        def result(self):
+            return self._result
+
+    monkeypatch.setattr(agent_dialogs, "AgentPatchPreviewDialog", FakeDialog)
+    return created
+
+
+def test_agent_dialog_apply_closes_only_after_applied(main_window, monkeypatch):
+    from PyQt6.QtWidgets import QMessageBox
+
+    created = _install_fake_agent_dialog(monkeypatch, click_apply=True)
+    bridge = MagicMock()
+    bridge.complete_approval.return_value = {"status": "applied"}
+    main_window._agent_bridge = bridge
+    monkeypatch.setattr(QMessageBox, "critical", MagicMock())
+
+    main_window._on_agent_approval_requested("approval-1", {"patch_id": "agent_001", "action": "apply"})
+
+    bridge.complete_approval.assert_called_once_with("approval-1", True)
+    from PyQt6.QtWidgets import QDialog
+
+    assert created[0].result() == QDialog.DialogCode.Accepted
+
+
+def test_agent_dialog_apply_failure_keeps_dialog_open(main_window, monkeypatch):
+    from PyQt6.QtWidgets import QMessageBox
+
+    created = _install_fake_agent_dialog(monkeypatch, click_apply=True)
+    bridge = MagicMock()
+    bridge.complete_approval.return_value = {"status": "failed", "error": {"message": "apply failed"}}
+    main_window._agent_bridge = bridge
+    critical = MagicMock()
+    monkeypatch.setattr(QMessageBox, "critical", critical)
+
+    main_window._on_agent_approval_requested("approval-1", {"patch_id": "agent_001", "action": "apply"})
+
+    assert bridge.complete_approval.call_args_list[0].args == ("approval-1", True)
+    assert bridge.complete_approval.call_args_list[1].args == ("approval-1", False)
+    assert created[0].result().name == "Rejected"
+    critical.assert_called_once()
+
+
+def test_agent_dialog_reject_completes_approval_false(main_window, monkeypatch):
+    _install_fake_agent_dialog(monkeypatch, click_apply=False)
+    bridge = MagicMock()
+    bridge.complete_approval.return_value = {"status": "rejected"}
+    main_window._agent_bridge = bridge
+
+    main_window._on_agent_approval_requested("approval-1", {"patch_id": "agent_001", "action": "apply"})
+
+    bridge.complete_approval.assert_called_once_with("approval-1", False)
+
+
+@pytest.mark.parametrize(
+    ("answer", "approved", "status"),
+    [
+        ("Yes", True, "rolled_back"),
+        ("No", False, "rejected"),
+    ],
+)
+def test_agent_rollback_requires_approval(main_window, monkeypatch, answer, approved, status):
+    from PyQt6.QtWidgets import QMessageBox
+
+    standard_button = getattr(QMessageBox.StandardButton, answer)
+    question = MagicMock(return_value=standard_button)
+    monkeypatch.setattr(QMessageBox, "question", question)
+    monkeypatch.setattr(QMessageBox, "information", MagicMock())
+    monkeypatch.setattr(QMessageBox, "critical", MagicMock())
+    bridge = MagicMock()
+    bridge.complete_approval.return_value = {"status": status}
+    main_window._agent_bridge = bridge
+
+    main_window._on_agent_approval_requested(
+        "approval-1",
+        {"patch_id": "agent_001", "action": "rollback"},
+    )
+
+    assert question.call_args.args[4] == QMessageBox.StandardButton.No
+    bridge.complete_approval.assert_called_once_with("approval-1", approved)
+
+
+def test_agent_project_update_logs_unexpected_exception(main_window, monkeypatch, caplog):
+    from PyQt6.QtWidgets import QMessageBox
+
+    monkeypatch.setattr(main_window._state, "set_data_matrix", MagicMock(side_effect=RuntimeError("notification boom")))
+    critical = MagicMock()
+    monkeypatch.setattr(QMessageBox, "critical", critical)
+
+    main_window._on_agent_project_updated(object(), {})
+
+    critical.assert_called_once()
+    assert "notification boom" in caplog.text
+    assert "agent_ui_error" in caplog.text
+
+
+def test_agent_approval_slot_logs_unexpected_bridge_exception(main_window, monkeypatch, caplog):
+    from PyQt6.QtWidgets import QMessageBox
+
+    monkeypatch.setattr(QMessageBox, "question", MagicMock(return_value=QMessageBox.StandardButton.Yes))
+    critical = MagicMock()
+    monkeypatch.setattr(QMessageBox, "critical", critical)
+    bridge = MagicMock()
+    bridge.complete_approval.side_effect = RuntimeError("bridge boom")
+    main_window._agent_bridge = bridge
+
+    main_window._on_agent_approval_requested(
+        "approval-1",
+        {"patch_id": "agent_001", "action": "rollback"},
+    )
+
+    critical.assert_called_once()
+    assert "bridge boom" in caplog.text
+    assert "agent_ui_error" in caplog.text
+
+
+def test_close_event_closes_agent_bridge(main_window):
+    main_window._state.clear()
+    bridge = MagicMock()
+    main_window._agent_bridge = bridge
+    main_window._save_settings = MagicMock()
+    main_window._status_timer = MagicMock()
+    main_window._drain_thread_pool = MagicMock(return_value=True)
+    event = MagicMock()
+
+    main_window.closeEvent(event)
+
+    bridge.close.assert_called_once_with()
+    event.accept.assert_called_once_with()
+
+
+def test_agent_bridge_starts_after_actions_are_created():
+    import inspect
+
+    from views.ui_main_window import MainWindow
+
+    source = inspect.getsource(MainWindow.__init__)
+    assert source.index("self._setup_connections()") < source.index("self._start_agent_bridge()")

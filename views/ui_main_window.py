@@ -35,6 +35,8 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:  # pragma: no cover - typing only
     import numpy.typing as npt
 
+    from models.data_matrix import DataMatrix
+
 logger = logging.getLogger(__name__)
 
 import contextlib
@@ -1521,6 +1523,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         self._logger = logging.getLogger(f"{__name__}.MainWindow")
         self._logger.info("MainWindow created")
+        self._agent_bridge = None
 
         # Initialize controllers
         self._data_controller = DataController()
@@ -1552,6 +1555,10 @@ class MainWindow(QMainWindow):
 
         # Setup connections
         self._setup_connections()
+
+        # Agent QActions are created by _create_ui, so startup can safely
+        # disable them if the loopback Bridge cannot listen.
+        self._start_agent_bridge()
 
         # Load settings
         self._load_settings()
@@ -2205,6 +2212,211 @@ class MainWindow(QMainWindow):
         self._btn_ripley_k.clicked.connect(self._on_run_ripley_k)
         self._register_data_button(self._btn_ripley_k)
 
+    def _log_agent_error(self, action: str, exc: Exception) -> None:
+        from paleoast_agent.errors import AgentError
+
+        if isinstance(exc, AgentError):
+            error = exc
+        else:
+            error = AgentError(
+                "agent_ui_error",
+                str(exc) or "Unexpected Agent UI error",
+                {"error_type": type(exc).__name__},
+            )
+        self._logger.warning("%s [%s]: %s", action, error.code, error.message)
+
+    def _report_agent_error(self, action: str, exc: Exception) -> None:
+        from PyQt6.QtWidgets import QMessageBox
+
+        self._log_agent_error(action, exc)
+        QMessageBox.critical(self, _("Agent Project Error"), _(str(exc) or "Unexpected Agent UI error"))
+
+    @staticmethod
+    def _agent_result_message(result: dict[str, Any]) -> str:
+        error = result.get("error")
+        if isinstance(error, dict):
+            return str(error.get("message") or error.get("code") or result)
+        return str(error or result)
+
+    def _start_agent_bridge(self) -> bool:
+        from views.agent_bridge import AgentBridgeServer
+
+        self._agent_bridge = None
+        bridge = None
+        try:
+            bridge = AgentBridgeServer(self._agent_project_provider, parent=self)
+            bridge.start()
+            bridge.approval_requested.connect(self._on_agent_approval_requested)
+            bridge.project_updated.connect(self._on_agent_project_updated)
+        except Exception as exc:
+            if bridge is not None:
+                with contextlib.suppress(Exception):
+                    bridge.close()
+            self._log_agent_error("Agent Bridge unavailable", exc)
+            for action_name in ("_export_agent_action", "_preview_agent_action", "_rollback_agent_action"):
+                action = getattr(self, action_name, None)
+                if action is not None:
+                    action.setEnabled(False)
+            return False
+        self._agent_bridge = bridge
+        return True
+
+    def _agent_project_provider(self) -> tuple[Any, dict[str, Any]]:
+        return self._state.data_matrix, self._state.snapshot_cache()
+
+    def _validated_agent_patch_path(self, selected_path: str) -> Path:
+        from paleoast_agent.errors import AgentError
+        from paleoast_agent.paths import checked_project_path
+
+        project_root = getattr(self._agent_bridge, "_project_root", None)
+        if project_root is None:
+            raise AgentError("project_not_bound", "No project is bound to the GUI Bridge")
+
+        selected = Path(selected_path)
+        message = "Selected JSON must resolve to the bound project's patches/<patch_id>.json file."
+        if selected.suffix.lower() != ".json":
+            raise AgentError("invalid_patch_path", message)
+        expected = checked_project_path(Path(project_root), Path("patches") / f"{selected.stem}.json")
+        try:
+            selected_resolved = selected.resolve()
+            expected_resolved = expected.resolve()
+        except (OSError, RuntimeError) as exc:
+            raise AgentError("invalid_patch_path", message) from exc
+        if selected_resolved != expected_resolved:
+            raise AgentError("invalid_patch_path", message)
+        if not expected_resolved.is_file():
+            raise AgentError("patch_not_found", "The selected patch JSON does not exist.")
+        return expected_resolved
+
+    def _request_agent_patch(self, method: str, title: str) -> None:
+        from PyQt6.QtWidgets import QFileDialog
+
+        from paleoast_agent.errors import AgentError
+
+        bridge = self._agent_bridge
+        if bridge is None:
+            self._report_agent_error(
+                "Agent patch request failed", AgentError("bridge_unavailable", "Agent Bridge is unavailable.")
+            )
+            return
+        selected = QFileDialog.getOpenFileName(self, title, "", _("JSON Files (*.json)"))[0]
+        if not selected:
+            return
+        try:
+            patch_path = self._validated_agent_patch_path(selected)
+            response = bridge._handle_request(
+                {
+                    "token": bridge.token,
+                    "method": method,
+                    "params": {"patch_id": patch_path.stem},
+                }
+            )
+            if not response.get("ok"):
+                error = response.get("error", {})
+                if isinstance(error, dict):
+                    raise AgentError(
+                        str(error.get("code", "bridge_error")),
+                        str(error.get("message") or "Agent request failed."),
+                    )
+                raise AgentError("bridge_error", str(error or "Agent request failed."))
+        except Exception as exc:
+            self._report_agent_error("Agent patch request failed", exc)
+
+    def _export_agent_project(self) -> None:
+        from PyQt6.QtWidgets import QFileDialog, QMessageBox
+
+        from paleoast_agent.errors import AgentError
+
+        bridge = self._agent_bridge
+        if bridge is None:
+            self._report_agent_error(
+                "Agent project export failed", AgentError("bridge_unavailable", "Agent Bridge is unavailable.")
+            )
+            return
+        root = QFileDialog.getExistingDirectory(self, _("Export Agent Project"), "")
+        if not root:
+            return
+        confirmed = QMessageBox.question(
+            self,
+            _("Agent Data Export"),
+            _(
+                "The exported project includes the current matrix, metadata, cached results, and project files. "
+                "An Agent may send this data to its model provider. Continue?"
+            ),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if confirmed != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            bridge.export_project(Path(root))
+            QMessageBox.information(self, _("Agent Project Exported"), str(root))
+        except Exception as exc:
+            self._report_agent_error("Agent project export failed", exc)
+
+    def _preview_agent_patch(self) -> None:
+        self._request_agent_patch("request_apply_patch", _("Preview Agent Patch"))
+
+    def _rollback_agent_patch(self) -> None:
+        self._request_agent_patch("request_rollback_patch", _("Rollback Agent Patch"))
+
+    def _on_agent_approval_requested(self, approval_id: str, preview: dict[str, Any]) -> None:
+        from PyQt6.QtWidgets import QDialog, QMessageBox
+
+        from paleoast_agent.errors import AgentError
+
+        bridge = self._agent_bridge
+        if bridge is None:
+            self._report_agent_error(
+                "Agent approval failed", AgentError("bridge_unavailable", "Agent Bridge is unavailable.")
+            )
+            return
+        try:
+            if preview.get("action") == "rollback":
+                confirmed = QMessageBox.question(
+                    self,
+                    _("Rollback Agent Patch"),
+                    _("Restore the project state from before patch {0}?").format(preview["patch_id"]),
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                result = bridge.complete_approval(approval_id, confirmed == QMessageBox.StandardButton.Yes)
+                if result.get("status") == "rolled_back":
+                    QMessageBox.information(self, _("Patch Rolled Back"), preview["patch_id"])
+                elif result.get("status") != "rejected":
+                    QMessageBox.critical(self, _("Patch Apply Failed"), _(self._agent_result_message(result)))
+                return
+
+            from views.agent_dialogs import AgentPatchPreviewDialog
+
+            dialog = AgentPatchPreviewDialog(preview, self)
+
+            def apply() -> None:
+                try:
+                    result = bridge.complete_approval(approval_id, True)
+                except Exception as exc:
+                    self._report_agent_error("Agent patch apply failed", exc)
+                    return
+                if result.get("status") == "applied":
+                    dialog.accept()
+                else:
+                    QMessageBox.critical(self, _("Patch Apply Failed"), _(self._agent_result_message(result)))
+
+            dialog._apply_button.clicked.connect(apply)
+            dialog.exec()
+            if dialog.result() != QDialog.DialogCode.Accepted:
+                bridge.complete_approval(approval_id, False)
+        except Exception as exc:
+            self._report_agent_error("Agent approval failed", exc)
+
+    def _on_agent_project_updated(self, matrix: "DataMatrix", results: dict[str, Any]) -> None:
+        try:
+            self._state.set_data_matrix(matrix, _record_undo=False, mark_modified=False)
+            self._state.restore_cache(results)
+            self._update_data_display()
+        except Exception as exc:
+            self._report_agent_error("Agent project update failed", exc)
+
     def _get_groups(self) -> list[int] | None:
         """Get group labels from row metadata, converted to integer indices.
 
@@ -2374,6 +2586,13 @@ class MainWindow(QMainWindow):
         for action in self._data_actions:
             action.setEnabled(has_data)
 
+        # A failed Bridge must stay unavailable even after later data changes.
+        if getattr(self, "_agent_bridge", None) is None:
+            for action_name in ("_export_agent_action", "_preview_agent_action", "_rollback_agent_action"):
+                action = getattr(self, action_name, None)
+                if action is not None:
+                    action.setEnabled(False)
+
         # Update all registered data-dependent buttons. Undo/Redo
         # buttons are registered as data buttons but their actual
         # availability depends on the StateManager undo/redo stacks,
@@ -2484,6 +2703,23 @@ class MainWindow(QMainWindow):
         file_menu.addAction(export_plot_action)
         self._register_data_action(export_plot_action)
         self._export_plot_action = export_plot_action
+
+        file_menu.addSeparator()
+
+        self._export_agent_action = QAction(_("Export Agent Project..."), self)
+        self._export_agent_action.triggered.connect(self._export_agent_project)
+        file_menu.addAction(self._export_agent_action)
+        self._register_data_action(self._export_agent_action)
+
+        self._preview_agent_action = QAction(_("Preview Agent Patch..."), self)
+        self._preview_agent_action.triggered.connect(self._preview_agent_patch)
+        file_menu.addAction(self._preview_agent_action)
+
+        self._rollback_agent_action = QAction(_("Rollback Agent Patch..."), self)
+        self._rollback_agent_action.triggered.connect(self._rollback_agent_patch)
+        file_menu.addAction(self._rollback_agent_action)
+
+        file_menu.addSeparator()
 
         # Editable-R export. Two actions on purpose: one regenerates the .R
         # (and therefore overwrites an edited file, after asking), the other
@@ -6800,6 +7036,17 @@ class MainWindow(QMainWindow):
 
         # Save settings
         self._save_settings()
+
+        # Stop only this window's Bridge. AgentBridgeServer removes the
+        # connection file only when its token still matches.
+        agent_bridge = getattr(self, "_agent_bridge", None)
+        if agent_bridge is not None:
+            try:
+                agent_bridge.close()
+            except Exception as exc:
+                self._log_agent_error("Agent Bridge close failed", exc)
+            finally:
+                self._agent_bridge = None
 
         # Stop status timer
         self._status_timer.stop()

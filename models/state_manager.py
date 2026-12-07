@@ -424,6 +424,18 @@ class StateManager:
                 return self._analysis_cache[key]
             return None
 
+    def snapshot_cache(self) -> dict[str, Any]:
+        """Return a shallow snapshot of the analysis cache."""
+        with self._read_write_lock:
+            return dict(self._analysis_cache)
+
+    def restore_cache(self, values: dict[str, Any]) -> None:
+        """Replace the analysis cache with the supplied values."""
+        with self._read_write_lock:
+            self._analysis_cache.clear()
+            for key, value in values.items():
+                self.cache_result(key, value)
+
     def clear_cache(self) -> None:
         """Clear the analysis cache."""
         with self._read_write_lock:
