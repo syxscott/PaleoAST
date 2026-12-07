@@ -56,7 +56,49 @@ jobs:
       #     stands; bump it deliberately, together with whatever it then
       #     complains about.
       - run: pip install mypy==2.4.1 numpy scipy pandas matplotlib PyQt6==6.11.0
-      - run: mypy --config-file pyproject.toml config/ models/ controllers/ stats/ ecology/ utils/ views/
+      - run: mypy --config-file pyproject.toml config/ models/ controllers/ stats/ ecology/ utils/ views/ paleoast_agent/
+
+  # =========================================================================
+  # Agent Integration (optional MCP SDK isolated from the PyQt/R matrix)
+  # =========================================================================
+  agent:
+    name: Agent integration
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install system libraries for PyQt6 (Linux)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libegl1 libgl1 libxkbcommon-x11-0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-shape0 libxcb-xinerama0 libxcb-cursor0
+      - run: pip install -e ".[dev,full,agent]"
+      - name: Run Agent core and real MCP wire tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+          MPLBACKEND: Agg
+        run: pytest tests/paleoast_agent/ -p no:cacheprovider --tb=short
+      # Keep Qt suites in separate processes: Bridge and dialog tests trigger a
+      # native Qt lifecycle crash when combined on Windows.
+      - name: Run Agent Bridge tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+          MPLBACKEND: Agg
+        run: pytest tests/views/test_agent_bridge.py -p no:cacheprovider --tb=short
+      - name: Run Agent dialog tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+          MPLBACKEND: Agg
+        run: pytest tests/views/test_agent_dialogs.py -p no:cacheprovider --tb=short
+      - name: Run main window Agent wiring tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+          MPLBACKEND: Agg
+        run: pytest tests/controllers/test_main_window_wiring.py -p no:cacheprovider --tb=short
+      - run: paleoast-agent --help
+      - run: paleoast-agent-mcp --help
 
   # =========================================================================
   # Unit & Property Tests (full matrix)

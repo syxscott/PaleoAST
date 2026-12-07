@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Headless Agent project core** (`paleoast_agent/`) -- versioned
+  `paleoast_project_v1` projects, immutable snapshots and working copies,
+  typed catalog-driven analyses, run records, figure artifacts, SHA-256
+  reproducibility manifests, and validated patch creation, preview, apply,
+  and rollback. The core is Qt-free and keeps project paths inside the
+  selected project root.
+- **Agent CLI and optional stdio MCP server** -- `paleoast-agent` exposes
+  JSON project inspection, snapshots, synchronous analysis/workflows, and
+  patch workflows; `paleoast-agent-mcp` exposes the same project through
+  typed MCP tools and resources, including cancellable background jobs.
+  Both console scripts and the `agent` extra (`mcp>=1.26,<2`) are packaged;
+  applying or rolling back a patch still requires GUI approval.
+- **GUI Agent export and approval flow** -- File-menu actions export the
+  current matrix, metadata, cached results, and project files after an
+  explicit data-egress confirmation, preview patch operations, run summaries,
+  warnings, and a figure thumbnail, and require approval before apply or
+  rollback. Approved changes reload the matrix and cached results in the
+  running application.
+- **Agent packaging, regression, and real MCP wire tests** -- packaging tests
+  guard the console scripts, optional extra, package discovery, coverage, and
+  Ruff first-party classification. A dedicated Linux CI job installs
+  `[dev,full,agent]`, runs the Agent/GUI regression suite offscreen, exercises
+  the real stdio MCP wire tests, and checks both help commands.
 - **Dependabot now watches this repository** (`.github/dependabot.yml`) --
   the repository-level "Dependabot alerts" and "Dependabot security updates"
   switches are on, and the manifest covers `pip` (`requirements.txt`,

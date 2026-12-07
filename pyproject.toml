@@ -219,6 +219,7 @@ known-first-party = [
     "stats", "morphometrics", "morpho3d", "stratigraphy",
     "visualization", "utils", "phylogenetics", "macroevolution",
     "parsers", "hpc", "reporting", "state_machine",
+    "paleoast_agent",
 ]
 
 # =============================================================================
@@ -356,6 +357,7 @@ source = [
     "utils",
     "views",
     "visualization",
+    "paleoast_agent",
 ]
 omit = [
     "tests*",
