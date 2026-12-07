@@ -17,6 +17,7 @@ import numpy as np
 
 from plugins.base import AnalysisResult
 
+from .artifacts import ArtifactService
 from .catalog import CatalogService
 from .errors import AgentError
 from .hashing import hash_file, sha256_bytes
@@ -214,6 +215,7 @@ class AnalysisService:
         self._write(working_root, record)
         if not success:
             raise AgentError("analysis_failed", str(outcome.error), {"run_id": run_id})
+        ArtifactService().save(working_root, record, payload, project.matrix)
         return record
 
     def run_workflow(

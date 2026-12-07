@@ -1,0 +1,91 @@
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from matplotlib.figure import Figure
+
+from models.data_matrix import DataMatrix
+from plot_export import PlotExportOptions, export_figure
+from visualization.pca_plot import PCAPlotter
+
+from .hashing import hash_file
+from .jsoncodec import loads_strict
+from .project import ProjectStore
+from .runs import RunRecord
+
+
+class ArtifactService:
+    def save(self, working_root: Path, record: RunRecord, payload: Any, matrix: DataMatrix) -> list[dict[str, Any]]:
+        figures: list[tuple[str, Figure]] = []
+        if record.analysis == "pca":
+            plotter = PCAPlotter()
+            if payload.scores.shape[1] >= 2:
+                figures.append(("pca_scores", plotter.plot_scores(payload, labels=matrix.row_labels)))
+            figures.append(("pca_scree", plotter.plot_scree(payload)))
+        elif isinstance(payload, Figure):
+            figures.append((record.analysis, payload))
+
+        artifacts: list[dict[str, Any]] = []
+        for name, figure in figures:
+            try:
+                for image_format in ("png", "svg"):
+                    relative = Path("figures") / f"{record.run_id}_{name}.{image_format}"
+                    destination = working_root / relative
+                    export_figure(
+                        figure,
+                        str(destination),
+                        PlotExportOptions(format=image_format, dpi=300, background="white"),
+                    )
+                    artifacts.append(
+                        {
+                            "path": relative.as_posix(),
+                            "format": image_format,
+                            "mime_type": "image/png" if image_format == "png" else "image/svg+xml",
+                            "sha256": hash_file(destination),
+                        }
+                    )
+            finally:
+                figure.clear()
+        if artifacts:
+            self._attach_manifest(working_root, record.run_id, artifacts)
+        return artifacts
+
+    @staticmethod
+    def _attach_manifest(working_root: Path, run_id: str, artifacts: list[dict[str, Any]]) -> None:
+        path = working_root / "manifests" / f"{run_id}.json"
+        manifest = loads_strict(path.read_text(encoding="utf-8"))
+        manifest_artifacts = {item["path"]: item for item in manifest.get("artifacts", [])}
+        for artifact in artifacts:
+            manifest_artifacts[artifact["path"]] = artifact
+        manifest["artifacts"] = list(manifest_artifacts.values())
+        ProjectStore.write_json(path, manifest)
+        store = ProjectStore(working_root)
+        store.save(store.load())
+
+
+def reproducibility_payload(record: RunRecord, manifest: dict[str, Any] | None = None) -> dict[str, Any]:
+    payload = {
+        "analysis": record.analysis,
+        "status": record.status,
+        "summary": record.summary,
+        "data": record.data,
+        "warnings": record.warnings,
+        "error": record.error,
+        "input_hash": record.input_hash,
+        "params": record.params,
+        "seed": record.seed,
+    }
+    if manifest is not None:
+        payload["software"] = manifest["software"]
+        payload["artifact_set"] = sorted(
+            [
+                {
+                    "name": Path(item["path"]).name.replace(record.run_id, "<run_id>"),
+                    "format": item.get("format") or Path(item["path"]).suffix.lstrip(".").lower(),
+                }
+                for item in manifest.get("artifacts", [])
+            ],
+            key=lambda item: (item["name"], item["format"]),
+        )
+    return payload
