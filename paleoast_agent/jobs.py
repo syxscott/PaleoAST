@@ -256,7 +256,7 @@ class JobManager:
             except Exception as exc:
                 cleanup_error = exc
             if job.pending_result is not None and outcome is not None:
-                if outcome[0] == "cancelled" or (outcome[1] or {}).get("code") == "job_timeout":
+                if outcome[0] == "cancelled" or (outcome[1] or {}).get("code") in {"job_timeout", "job_no_result"}:
                     outcome = self._result_outcome(job.pending_result)
             try:
                 self._cleanup(job, process)

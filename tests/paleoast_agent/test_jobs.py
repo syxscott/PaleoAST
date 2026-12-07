@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import multiprocessing as mp
+import queue
 import subprocess
 import sys
 import textwrap
@@ -16,7 +17,7 @@ import pytest
 
 from models.data_matrix import DataMatrix
 from paleoast_agent.errors import AgentError
-from paleoast_agent.jobs import JobManager
+from paleoast_agent.jobs import JobManager, _Job
 from paleoast_agent.project import ProjectStore
 from paleoast_agent.snapshots import SnapshotService
 from tests.paleoast_agent.job_worker_fixture import (
@@ -252,6 +253,93 @@ def test_final_result_survives_timeout_race(tmp_path: Path) -> None:
         assert status["result"] == {"value": 9}
         assert status["error"] is None
         assert_no_new_children(previous)
+
+
+@pytest.mark.parametrize(
+    ("final_result", "expected_status"),
+    [
+        ({"status": "succeeded", "result": {"value": 10}}, "succeeded"),
+        (
+            {
+                "status": "failed",
+                "error": {
+                    "code": "late_worker_failure",
+                    "message": "late failure",
+                    "details": {},
+                    "retryable": False,
+                    "traceback": None,
+                },
+            },
+            "failed",
+        ),
+    ],
+)
+def test_final_drain_result_overrides_job_no_result(
+    tmp_path: Path,
+    final_result: dict[str, Any],
+    expected_status: str,
+) -> None:
+    class LateResultOutput:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.closed = False
+
+        def get_nowait(self) -> dict[str, Any]:
+            self.calls += 1
+            if self.calls == 2:
+                return final_result
+            raise queue.Empty
+
+        def get(self, timeout: float) -> dict[str, Any]:
+            raise queue.Empty
+
+        def close(self) -> None:
+            self.closed = True
+
+        def join_thread(self) -> None:
+            return None
+
+    class FakeProcess:
+        pid = None
+
+        def start(self) -> None:
+            return None
+
+        def is_alive(self) -> bool:
+            return False
+
+        def join(self, timeout: float | None = None) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+    class FakeContext:
+        def __init__(self, output: LateResultOutput) -> None:
+            self.output = output
+
+        def Queue(self) -> LateResultOutput:
+            return self.output
+
+        def Process(self, target: Any, args: tuple[Any, ...]) -> FakeProcess:
+            return FakeProcess()
+
+    with job_manager(tmp_path) as jobs:
+        output = LateResultOutput()
+        jobs._context = FakeContext(output)
+        job = _Job(job_id="late-result")
+        jobs._jobs[job.job_id] = job
+
+        jobs._run(job, return_worker, ())
+        status = jobs.status(job.job_id)
+
+        assert status["status"] == expected_status
+        if expected_status == "succeeded":
+            assert status["result"] == {"value": 10}
+            assert status["error"] is None
+        else:
+            assert status["error"]["code"] == "late_worker_failure"
+        assert output.closed
 
 
 def test_callable_failure_is_not_success(tmp_path: Path) -> None:
