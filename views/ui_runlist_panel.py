@@ -142,7 +142,11 @@ class RunListPanel(QDockWidget):
         header = self._table.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
+        header.resizeSection(3, 180)
+        self._table.setWordWrap(True)
         self._table.verticalHeader().setVisible(False)
+        self._table.verticalHeader().setMinimumSectionSize(40)
         self._table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self._table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
         self._table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
@@ -201,7 +205,11 @@ class RunListPanel(QDockWidget):
                 status,
             )
             for col, text in enumerate(cells):
-                self._table.setItem(row, col, QTableWidgetItem(str(text)))
+                table_item = QTableWidgetItem(str(text))
+                if col == 3:
+                    table_item.setToolTip(str(text))
+                self._table.setItem(row, col, table_item)
+        self._table.resizeRowsToContents()
 
     def item_changed(self, item: RunQueueItem) -> None:
         """RunQueue on_change hook: repaint one row (and the busy state)."""
@@ -212,7 +220,10 @@ class RunListPanel(QDockWidget):
         status = _status_label(item.status)
         if item.error:
             status = f"{status}: {item.error}"
-        self._table.setItem(row, 3, QTableWidgetItem(status))
+        status_item = QTableWidgetItem(status)
+        status_item.setToolTip(status)
+        self._table.setItem(row, 3, status_item)
+        self._table.resizeRowToContents(row)
         self._run_all_button.setEnabled(not self._queue.is_busy())
 
     # ------------------------------------------------------------------

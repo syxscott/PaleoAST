@@ -131,7 +131,6 @@ class PermutationTestDialog(QDialog):
         self._n_perm_spin.setToolTip(_("Number of random permutations used to estimate the p-value."))
         n_perm_layout.addWidget(self._n_perm_spin)
         self._slow_warning_label = QLabel()
-        self._slow_warning_label.setStyleSheet("color: #c08020;")
         self._n_perm_spin.valueChanged.connect(self._update_slow_warning)
         n_perm_layout.addWidget(self._slow_warning_label, 1)
         form.addRow(_("Permutations:"), self._make_form_row(n_perm_layout))
@@ -217,6 +216,7 @@ class PermutationTestDialog(QDialog):
             }}
             """
         )
+        self._slow_warning_label.setStyleSheet(f"color: {palette.warning};")
 
     # ------------------------------------------------------------------
     # Public API
@@ -337,22 +337,30 @@ class PreferencesDialog(QDialog):
         from PyQt6.QtWidgets import (
             QDialogButtonBox,
             QFormLayout,
+            QFrame,
             QGroupBox,
             QLineEdit,
+            QScrollArea,
         )
 
         self.setWindowTitle(_("Preferences"))
         self.setModal(True)
         self.setMinimumWidth(420)
+        self.setMaximumHeight(max(1, self.screen().availableGeometry().height() - 40))
 
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 16, 16, 16)
         root.setSpacing(12)
-        # The groups below size to their contents. Without a stretch before the
-        # button row, a dialog taller than its content would hand the extra
-        # height to the group boxes equally, so each one showed a band of
-        # empty space under its last row and the sections read as unrelated
-        # boxes. The stretch is added at the bottom instead.
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        settings = QWidget()
+        settings_layout = QVBoxLayout(settings)
+        settings_layout.setContentsMargins(0, 0, 0, 0)
+        settings_layout.setSpacing(12)
+        scroll.setWidget(settings)
+        root.addWidget(scroll, stretch=1)
 
         # --- Language -----------------------------------------------------
         lang_group = QGroupBox(_("Interface"))
@@ -370,7 +378,7 @@ class PreferencesDialog(QDialog):
         self._dark_theme_check.setChecked(self._current["dark_theme"])
         self._dark_theme_check.setToolTip(_("Use the dark theme for the interface and the interactive figures."))
         lang_form.addRow(self._dark_theme_check)
-        root.addWidget(lang_group)
+        settings_layout.addWidget(lang_group)
 
         # --- CSV defaults -------------------------------------------------
         csv_group = QGroupBox(_("CSV Loading Defaults"))
@@ -382,7 +390,7 @@ class PreferencesDialog(QDialog):
         self._csv_rowlabels_check = QCheckBox(_("First CSV column contains row labels"))
         self._csv_rowlabels_check.setChecked(self._current["csv_has_row_labels"])
         csv_layout.addWidget(self._csv_rowlabels_check)
-        root.addWidget(csv_group)
+        settings_layout.addWidget(csv_group)
 
         # --- Plot defaults ------------------------------------------------
         plot_group = QGroupBox(_("Plot Defaults"))
@@ -395,7 +403,7 @@ class PreferencesDialog(QDialog):
         self._figsize_edit.setPlaceholderText("width,height (inches)")
         self._figsize_edit.setToolTip(_("Two comma-separated numbers, e.g. ``8,6`` for 8 inches wide."))
         plot_form.addRow(_("Figure size:"), self._figsize_edit)
-        root.addWidget(plot_group)
+        settings_layout.addWidget(plot_group)
 
         # --- R plotting ---------------------------------------------------
         # These feed RPlotSpec in visualization/r_export.py. The theme and the
@@ -416,6 +424,7 @@ class PreferencesDialog(QDialog):
             )
         )
         path_layout.addWidget(self._r_rscript_edit)
+        self._r_rscript_edit.textChanged.connect(self._refresh_r_status)
         detect_btn = QPushButton(_("Detect R"), path_row)
         detect_btn.clicked.connect(self._on_detect_r)
         path_layout.addWidget(detect_btn)
@@ -423,7 +432,6 @@ class PreferencesDialog(QDialog):
 
         self._r_detected = QLabel("", r_group)
         self._r_detected.setWordWrap(True)
-        self._r_detected.setStyleSheet("color: #64748B; font-size: 11px;")
         r_form.addRow("", self._r_detected)
         self._refresh_r_status()
 
@@ -474,13 +482,8 @@ class PreferencesDialog(QDialog):
         self._r_timeout_spin.setValue(self._current["r_timeout"])
         self._r_timeout_spin.setToolTip(_("How long to wait for R before giving up. A huge grid can be slow."))
         r_form.addRow(_("Timeout:"), self._r_timeout_spin)
-        root.addWidget(r_group)
-        # Push the action buttons to the bottom while the groups above stay
-        # their natural height. A stretch is the right tool; setting
-        # AlignTop on the layout would top-align the button row too and leave
-        # the empty space *below* the buttons, which is worse than the
-        # original problem of stretched group boxes.
-        root.addStretch(1)
+        settings_layout.addWidget(r_group)
+        settings_layout.addStretch(1)
         # --- Bottom buttons -----------------------------------------------
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         # Qt's own translations for these two buttons are English-only, so a
@@ -508,10 +511,17 @@ class PreferencesDialog(QDialog):
         from visualization.r_render import find_rscript
 
         exe = find_rscript(self._r_rscript_edit.text().strip())
+        self._r_script_found = exe is not None
         if exe is None:
             self._r_detected.setText(_("Rscript not found. Install R, or set its path above."))
         else:
             self._r_detected.setText(_("Found: {0}").format(exe))
+        self._apply_r_status_style()
+
+    def _apply_r_status_style(self) -> None:
+        palette = get_palette(getattr(self, "_is_dark_theme", False))
+        colour = palette.success if getattr(self, "_r_script_found", False) else palette.error
+        self._r_detected.setStyleSheet(f"color: {colour}; font-size: 11px;")
 
     def _apply_stylesheet(self) -> None:
         palette = get_palette(getattr(self, "_is_dark_theme", False))
@@ -548,6 +558,7 @@ class PreferencesDialog(QDialog):
             }}
             """
         )
+        self._apply_r_status_style()
 
     def setDarkTheme(self, is_dark: bool) -> None:
         self._is_dark_theme = bool(is_dark)

@@ -340,25 +340,25 @@ class TestAnnotationOffset:
     The fix adds ``annotate_offset=True`` and an iterative repel."""
 
     def test_overlapping_labels_get_vertically_dodged(self, canvas, pca_result):
-        rng = np.random.default_rng(4)
         # Stack five points on the exact same location — the historic
         # code wrote all five annotations on top of each other.
         scores = np.zeros((5, 3))
-        scores[:, 0] = rng.normal(scale=0.001, size=5)
-        scores[:, 1] = rng.normal(scale=0.001, size=5)
+        scores[:, 0] = 0.0
+        scores[:, 1] = 0.0
         labels = ["A", "B", "C", "D", "E"]
         pca_result.scores = scores
         canvas.plot_pca_scores(pca_result, labels=labels, annotate_offset=True)
+        canvas._canvas.draw()
 
         ann = [a for a in canvas._ax.texts if a.get_text() in labels]
         assert len(ann) == 5
-        # After the pixel-space repel, the annotations sit at distinct
-        # *data* y-positions because the dodge is converted back into
-        # data coordinates. Round to a coarse precision to ignore float
-        # jitter.
-        ys = [a.get_position()[1] for a in ann]
-        rounded = [round(float(y), 6) for y in ys]
-        assert len(set(rounded)) >= 2, f"All annotations collapsed to the same data y after dodge: {ys}"
+        renderer = canvas._canvas.get_renderer()
+        boxes = [annotation.get_window_extent(renderer) for annotation in ann]
+        for first_index in range(len(boxes)):
+            for second_index in range(first_index + 1, len(boxes)):
+                assert not boxes[first_index].overlaps(boxes[second_index])
+        ys = [annotation.get_position()[1] for annotation in ann]
+        assert len(set(round(float(y), 6) for y in ys)) >= 2
 
     def test_annotate_offset_false_keeps_legacy_layout(self, canvas, pca_result):
         rng = np.random.default_rng(5)

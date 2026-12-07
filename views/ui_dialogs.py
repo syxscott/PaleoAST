@@ -1120,6 +1120,7 @@ class ImportDialog(QDialog):
         file_select_layout.addWidget(self._file_path_edit)
 
         browse_btn = QPushButton(_("Browse..."))
+        browse_btn.setAutoDefault(False)
         browse_btn.clicked.connect(self._browse_file)
         file_select_layout.addWidget(browse_btn)
         file_layout.addLayout(file_select_layout)
@@ -1178,6 +1179,7 @@ class ImportDialog(QDialog):
         button_layout.addWidget(cancel_btn)
 
         import_btn = QPushButton(_("Import"))
+        import_btn.setDefault(True)
         import_btn.clicked.connect(self._import_data)
         button_layout.addWidget(import_btn)
 

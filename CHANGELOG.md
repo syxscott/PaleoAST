@@ -414,6 +414,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   moment it is changed.
 
 ### Fixed
+- **Seventeen rendered-UI defects found by operating the application are fixed.**
+  Long analysis forms, Preferences and PCM dialogs now scroll without pushing
+  their primary actions off-screen, and switching analyses removes stale form
+  controls; the Ribbon scrolls at narrow widths and its
+  dropdowns are keyboard-accessible and follow the active theme; navigation
+  leaves activate with Enter or Space; Save is disabled until data exists;
+  Import uses Enter for Import rather than Browse; Rscript status refreshes as
+  the path changes; warning/status text meets 4.5:1 contrast in both themes;
+  transparent plot export is honoured; preset buttons fit narrow dialogs; PCA
+  labels no longer overlap after rendering; long queue errors wrap and expose
+  their full tooltip; wide spreadsheet headers expose full column names; and
+  checked checkboxes paint a real check mark.  Regression tests cover each path.
 - **The type check stopped gating anything.**  The job installed `mypy numpy
   scipy pandas matplotlib PyQt6` without a version on any of them, so it
   picked up PyQt6 6.12.0 -- whose `PyQt6/QtGui.pyi` is not valid Python: it

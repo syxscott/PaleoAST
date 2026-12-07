@@ -26,7 +26,6 @@ from PyQt6.QtWidgets import (
     QFormLayout,
     QGridLayout,
     QGroupBox,
-    QHBoxLayout,
     QLabel,
     QLineEdit,
     QPushButton,
@@ -177,6 +176,8 @@ class PlotExportDialog(QDialog):
             self._color_mode_combo.blockSignals(False)
         # Save dialog title (used by the Browse button).
         self._save_dialog_title = _("Export Plot")
+        # Rebuilding the combo items above resets their enabled flags.
+        self._sync_format_dependent_widgets()
 
     @classmethod
     def _format_label_text(cls, fmt: str) -> str:
@@ -295,7 +296,7 @@ class PlotExportDialog(QDialog):
 
         # ---- Presets ----------------------------------------------------
         self._presets_group = QGroupBox(_("Presets"))
-        preset_layout = QHBoxLayout(self._presets_group)
+        preset_layout = QVBoxLayout(self._presets_group)
         self._preset_buttons: dict[str, QPushButton] = {}
         for preset_id in self.PRESET_LABELS:
             btn = QPushButton(self._preset_button_label(preset_id))
@@ -316,6 +317,8 @@ class PlotExportDialog(QDialog):
 
     def _wire_signals(self) -> None:
         self._format_combo.currentIndexChanged.connect(self._sync_format_dependent_widgets)
+        self._bg_combo.currentTextChanged.connect(self._on_background_changed)
+        self._transparent_checkbox.toggled.connect(self._on_transparency_changed)
         self._browse_btn.clicked.connect(self._on_browse_clicked)
 
     # ------------------------------------------------------------------
@@ -330,29 +333,49 @@ class PlotExportDialog(QDialog):
         if path:
             self._path_edit.setText(path)
 
+    def _on_background_changed(self, label: str) -> None:
+        wants_transparency = self._bg_value(label) == "transparent"
+        if wants_transparency and not self._supports_transparency():
+            self._bg_combo.setCurrentText(self._bg_label("white"))
+            self._transparent_checkbox.setChecked(False)
+            return
+        self._transparent_checkbox.setChecked(wants_transparency)
+
+    def _on_transparency_changed(self, checked: bool) -> None:
+        """Keep the background selector and checkbox telling the same story."""
+        if checked and not self._supports_transparency():
+            self._transparent_checkbox.setChecked(False)
+            if self._bg_value(self._bg_combo.currentText()) == "transparent":
+                self._bg_combo.setCurrentText(self._bg_label("white"))
+            return
+        if checked:
+            self._bg_combo.setCurrentText(self._bg_label("transparent"))
+        elif self._bg_value(self._bg_combo.currentText()) == "transparent":
+            self._bg_combo.setCurrentText(self._bg_label("white"))
+
     def _current_format(self) -> str:
         return self._format_combo.currentData() or "png"
+
+    def _supports_transparency(self) -> bool:
+        return self._current_format() in {"png", "svg"}
 
     def _sync_format_dependent_widgets(self) -> None:
         """Enable / disable inputs that depend on the chosen format."""
         fmt = self._current_format()
         is_raster = fmt in _RASTER_FORMATS
         is_jpeg = fmt == "jpg"
-        is_pdf = fmt == "pdf"
 
         self._dpi_spin.setEnabled(is_raster)
         self._quality_spin.setEnabled(is_jpeg)
-        # JPEG cannot honour transparency; disable to prevent the
-        # user from creating a configuration that we will then refuse
-        # on save.
-        if is_jpeg:
+        supports_transparency = self._supports_transparency()
+        transparent_index = self._bg_combo.findText(self._bg_label("transparent"))
+        if transparent_index >= 0:
+            self._bg_combo.model().item(transparent_index).setEnabled(supports_transparency)
+        self._transparent_checkbox.setEnabled(supports_transparency)
+        if not supports_transparency:
             self._transparent_checkbox.setChecked(False)
-            self._transparent_checkbox.setEnabled(False)
-        else:
-            self._transparent_checkbox.setEnabled(True)
-        # PDF does not support transparency either.
-        if is_pdf and self._transparent_checkbox.isChecked():
-            self._transparent_checkbox.setChecked(False)
+            if self._bg_value(self._bg_combo.currentText()) == "transparent":
+                self._bg_combo.setCurrentText(self._bg_label("white"))
 
         # Font embedding is only meaningful for vector formats.
         self._embed_fonts_checkbox.setEnabled(fmt in _VECTOR_FORMATS)

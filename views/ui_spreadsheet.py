@@ -37,11 +37,12 @@ import numpy as np
 
 logger = logging.getLogger(__name__)
 
-from PyQt6.QtCore import QItemSelection, QPoint, QSize, Qt, pyqtSignal
+from PyQt6.QtCore import QEvent, QItemSelection, QPoint, QSize, Qt, pyqtSignal
 from PyQt6.QtGui import QBrush, QColor, QCursor, QPainter, QPainterPath, QPen
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QApplication,
+    QHeaderView,
     QMenu,
     QMessageBox,
     QStyle,
@@ -49,6 +50,7 @@ from PyQt6.QtWidgets import (
     QStyleOptionViewItem,
     QTableWidget,
     QTableWidgetItem,
+    QToolTip,
     QVBoxLayout,
     QWidget,
 )
@@ -458,6 +460,22 @@ class RowHeaderMenu(QMenu):
         show_all_action.setData(("show_all", None))
 
 
+class SpreadsheetHeaderView(QHeaderView):
+    """Header that shows the complete name of the column under the cursor."""
+
+    def event(self, event):
+        if event.type() == QEvent.Type.ToolTip:
+            index = self.logicalIndexAt(event.pos())
+            if index >= 0:
+                label = self.model().headerData(index, Qt.Orientation.Horizontal, Qt.ItemDataRole.DisplayRole)
+                if label is not None:
+                    QToolTip.showText(event.globalPos(), str(label), self)
+                    return True
+            QToolTip.hideText()
+            return True
+        return super().event(event)
+
+
 class ScientificSpreadsheet(QWidget):
     """
     High-performance scientific spreadsheet widget.
@@ -554,6 +572,7 @@ class ScientificSpreadsheet(QWidget):
         self._table.setCornerButtonEnabled(True)
         self._table.setColumnCount(0)
         self._table.setRowCount(0)
+        self._table.setHorizontalHeader(SpreadsheetHeaderView(Qt.Orientation.Horizontal, self._table))
 
         # Cell editing. ``_on_item_changed`` implements the whole editing
         # chain (float parsing, revert on invalid input, undo stack,
@@ -824,12 +843,12 @@ class ScientificSpreadsheet(QWidget):
                 _reset_metadata=record_undo,
             )
 
-        # Resize columns to content - skip for very wide tables (performance)
+        # Resize columns to content - skip for very wide tables (performance).
+        # The custom header view still exposes each full column name on hover.
         MAX_COLS_FOR_RESIZE = 100
         if n_cols <= MAX_COLS_FOR_RESIZE:
             self._table.resizeColumnsToContents()
         else:
-            # Just set a reasonable default width for wide tables
             self._table.horizontalHeader().setDefaultSectionSize(80)
 
         self.dataChanged.emit()

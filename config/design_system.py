@@ -30,6 +30,7 @@ uses it, which is why the QSS interpolates ``{spacing.*}`` rather than
 hardcoding pixels.
 """
 
+from pathlib import Path
 
 # =============================================================================
 # Color Scheme (Light Theme - Modern)
@@ -282,6 +283,8 @@ class BorderRadius:
 def get_modern_stylesheet(palette: ColorPalette | None = None) -> str:
     """Generate comprehensive modern stylesheet for entire application."""
     colors = palette if palette is not None else ColorPalette()
+    checkmark_name = "checkmark_on_light.svg" if colors.on_primary.upper() == "#FFFFFF" else "checkmark_on_dark.svg"
+    checkmark_url = (Path(__file__).resolve().parent / "assets" / checkmark_name).as_posix()
     spacing = Spacing()
     typo = Typography()
     radius = BorderRadius()
@@ -501,7 +504,7 @@ QCheckBox::indicator:hover {{
 QCheckBox::indicator:checked {{
     background-color: {colors.primary};
     border-color: {colors.primary};
-    image: url(none);
+    image: url("{checkmark_url}");
 }}
 
 QRadioButton::indicator {{

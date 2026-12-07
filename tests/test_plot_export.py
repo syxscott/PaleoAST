@@ -299,8 +299,9 @@ def test_export_dialog_rejects_pdf_transparent(qapp_export, tmp_path):
     _set_format(dialog, "pdf")
     dialog._transparent_checkbox.setChecked(True)
 
-    with pytest.raises(ValueError):
-        dialog.get_options()
+    assert dialog._transparent_checkbox.isChecked() is False
+    assert dialog._bg_combo.currentText() == dialog._bg_label("white")
+    assert dialog.get_options().transparent is False
 
 
 def test_export_dialog_retranslates_on_language_change(qapp_export, tmp_path):

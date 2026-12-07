@@ -129,6 +129,9 @@ hiddenimports = [
 datas = [
     # Logo
     (str(PROJECT_ROOT / "logo.png"), "."),
+    # Checkbox state glyphs used by the global stylesheet
+    (str(PROJECT_ROOT / "config" / "assets" / "checkmark_on_light.svg"), "config/assets"),
+    (str(PROJECT_ROOT / "config" / "assets" / "checkmark_on_dark.svg"), "config/assets"),
     # i18n 翻译文件
     (str(PROJECT_ROOT / "config" / "i18n" / "translations_en.py"), "config/i18n"),
     (str(PROJECT_ROOT / "config" / "i18n" / "translations_zh.py"), "config/i18n"),

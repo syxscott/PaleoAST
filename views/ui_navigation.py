@@ -20,7 +20,7 @@ version: 1.1.0
 from collections.abc import Callable
 from enum import Enum
 
-from PyQt6.QtCore import QObject, QSize, Qt, pyqtSignal
+from PyQt6.QtCore import QEvent, QObject, QSize, Qt, pyqtSignal
 from PyQt6.QtGui import QBrush, QColor, QFont, QPainter, QPainterPath, QPen
 from PyQt6.QtWidgets import (
     QLineEdit,
@@ -796,6 +796,22 @@ class NavigationTree(QWidget):
         """Setup signal connections."""
         self._tree.itemClicked.connect(self._on_item_clicked)
         self._tree.itemDoubleClicked.connect(self._on_item_double_clicked)
+        self._tree.itemActivated.connect(self._on_item_activated)
+        self._tree.installEventFilter(self)
+
+    def _on_item_activated(self, item: QTreeWidgetItem, column: int) -> None:
+        """Activate leaf items from the keyboard while preserving click behavior."""
+        if item.childCount() == 0:
+            self._on_item_clicked(item, column)
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        """Activate the current leaf with Space as well as Enter."""
+        if watched is self._tree and event.type() == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Space:
+            item = self._tree.currentItem()
+            if item is not None and item.childCount() == 0:
+                self._on_item_activated(item, self._tree.currentColumn())
+                return True
+        return super().eventFilter(watched, event)
 
     def _on_item_clicked(self, item: QTreeWidgetItem, column: int) -> None:
         """
@@ -823,7 +839,8 @@ class NavigationTree(QWidget):
         Handle item double-click.
 
         Double-click on item with children toggles expansion.
-        Double-click on leaf item triggers the same action as single-click.
+        Leaf activation is handled by ``itemActivated`` so a double-click
+        cannot emit the business action twice.
         """
         nav_item = getattr(item, "_nav_item", None)
         if not nav_item:
@@ -833,10 +850,7 @@ class NavigationTree(QWidget):
         if item.childCount() > 0:
             item.setExpanded(not item.isExpanded())
         else:
-            # Trigger the same action as single-click
             self._tree.setCurrentItem(item)
-            self.itemClicked.emit(nav_item)
-            self.sectionChanged.emit(nav_item.section)
 
     def get_current_item(self) -> NavigationItem | None:
         """Get currently selected navigation item."""

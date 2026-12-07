@@ -21,11 +21,13 @@ from PyQt6.QtGui import QFont
 from PyQt6.QtWidgets import (
     QComboBox,
     QDialog,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QLabel,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QTextEdit,
     QVBoxLayout,
@@ -103,6 +105,16 @@ class PCMBaseDialog(QDialog):
         title_label.setFont(title_font)
         layout.addWidget(title_label)
 
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        content = QWidget()
+        content_layout = QVBoxLayout(content)
+        content_layout.setContentsMargins(0, 0, 0, 0)
+        content_layout.setSpacing(12)
+        scroll.setWidget(content)
+        layout.addWidget(scroll, stretch=1)
+
         # Tree input
         tree_group = QGroupBox(_("Phylogenetic Tree (Newick format)"))
         tree_layout = QVBoxLayout(tree_group)
@@ -116,7 +128,7 @@ class PCMBaseDialog(QDialog):
         load_tree_btn.clicked.connect(self._load_tree_file)
         tree_layout.addWidget(load_tree_btn)
 
-        layout.addWidget(tree_group)
+        content_layout.addWidget(tree_group)
 
         # Trait data input
         trait_group = QGroupBox(_("Trait Data"))
@@ -139,12 +151,12 @@ class PCMBaseDialog(QDialog):
         self._trait_input.setMaximumHeight(100)
         trait_layout.addWidget(self._trait_input)
 
-        layout.addWidget(trait_group)
+        content_layout.addWidget(trait_group)
 
         # Method-specific content (subclasses override)
         self._method_widget = QWidget()
         QVBoxLayout(self._method_widget)
-        layout.addWidget(self._method_widget, 1)
+        content_layout.addWidget(self._method_widget, 1)
 
         # Results
         results_group = QGroupBox(_("Results"))
@@ -155,7 +167,7 @@ class PCMBaseDialog(QDialog):
         self._results_text.setMaximumHeight(120)
         results_layout.addWidget(self._results_text)
 
-        layout.addWidget(results_group)
+        content_layout.addWidget(results_group)
 
         # Buttons
         button_layout = QHBoxLayout()
@@ -472,6 +484,7 @@ class PhyloANOVADialog(PCMBaseDialog):
             _("Homo_sapiens=Human\nPan_troglodytes=GreatApes\nGorilla_gorilla=GreatApes")
         )
         self._group_input.setMaximumHeight(100)
+        self._group_input.setMinimumHeight(60)
         group_layout.addWidget(self._group_input)
 
         # Permutations

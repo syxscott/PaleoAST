@@ -69,6 +69,7 @@ from PyQt6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
     QSpinBox,
     QSplitter,
@@ -741,6 +742,7 @@ class RibbonGroup(QWidget):
 
         self._title = title
         self._buttons: list[RibbonButton] = []
+        self._combos: list[QComboBox] = []
         self._is_dark_theme = False
 
         self._layout = QVBoxLayout(self)
@@ -787,10 +789,21 @@ class RibbonGroup(QWidget):
         """Add a combo box (dropdown) to the ribbon group."""
         combo = QComboBox(self)
         combo.addItems(items)
-        combo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        combo.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         if tooltip:
             combo.setToolTip(tooltip)
 
+        self._combos.append(combo)
+        self._apply_combo_stylesheet(combo)
+
+        if on_change:
+            combo.currentIndexChanged.connect(on_change)
+
+        self._button_layout.insertWidget(self._button_layout.count() - 1, combo)
+        return combo
+
+    def _apply_combo_stylesheet(self, combo: QComboBox) -> None:
+        """Apply the current theme to a ribbon combo box."""
         c = get_palette(self._is_dark_theme)
         t = Typography()
         combo.setStyleSheet(f"""
@@ -823,15 +836,10 @@ class RibbonGroup(QWidget):
                 color: {c.text_primary};
                 border: 1px solid {c.border_light};
                 selection-background-color: {c.primary};
+                selection-color: {c.on_primary};
                 min-width: 100px;
             }}
         """)
-
-        if on_change:
-            combo.currentIndexChanged.connect(on_change)
-
-        self._button_layout.insertWidget(self._button_layout.count() - 1, combo)
-        return combo
 
     def setDarkTheme(self, is_dark: bool) -> None:
         """Set dark/light theme and propagate to all buttons."""
@@ -848,6 +856,8 @@ class RibbonGroup(QWidget):
         )
         for button in self._buttons:
             button.setDarkTheme(is_dark)
+        for combo in self._combos:
+            self._apply_combo_stylesheet(combo)
 
 
 class RibbonTab(QWidget):
@@ -931,10 +941,16 @@ class RibbonBar(QWidget):
         self._main_layout.addWidget(self._tab_bar)
 
         # Content area
-        self._content_area = QWidget()
+        self._content_area = QScrollArea()
+        self._content_area.setWidgetResizable(True)
+        self._content_area.setFrameShape(QFrame.Shape.NoFrame)
+        self._content_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self._content_area.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._content_area.setMinimumHeight(68)
         self._content_area.setMaximumHeight(84)
-        self._content_layout = QHBoxLayout(self._content_area)
+        self._content_widget = QWidget()
+        self._content_area.setWidget(self._content_widget)
+        self._content_layout = QHBoxLayout(self._content_widget)
         self._content_layout.setContentsMargins(8, 4, 8, 4)
         self._content_layout.addStretch()
         self._main_layout.addWidget(self._content_area)
@@ -992,6 +1008,7 @@ class RibbonBar(QWidget):
             tab = self._tabs[index]
             self._content_layout.insertWidget(0, tab)
             tab.show()
+            self._content_area.horizontalScrollBar().setValue(0)
 
     def setDarkTheme(self, is_dark: bool) -> None:
         """Set dark/light theme and propagate to all tabs."""
@@ -1945,6 +1962,7 @@ class MainWindow(QMainWindow):
         self._btn_new = file_group.addButton("new_file", _("New"), _("Create new data matrix (Ctrl+N)"))
         self._btn_open = file_group.addButton("open_file", _("Open"), _("Open CSV file (Ctrl+O)"))
         self._btn_save = file_group.addButton("save_file", _("Save"), _("Save to file (Ctrl+S)"))
+        self._register_data_button(self._btn_save)
 
         # Edit operations group
         edit_group = home_tab.addGroup(_("Edit"))

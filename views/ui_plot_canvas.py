@@ -711,7 +711,7 @@ class InteractivePlotCanvas(QWidget):
             self._ax.legend(**self._legend_kwargs("upper right"))
         self._apply_axis_style()
 
-        self._canvas.draw()
+        self._draw_with_label_avoidance()
 
     # =========================================================================
     # PCoA Plotting Methods
@@ -828,7 +828,7 @@ class InteractivePlotCanvas(QWidget):
         if len(unique_groups) > 1:
             self._ax.legend(**self._legend_kwargs("upper right"))
 
-        self._canvas.draw()
+        self._draw_with_label_avoidance()
 
     # =========================================================================
     # CCA/RDA Plotting Methods (Triplot)
@@ -1019,7 +1019,7 @@ class InteractivePlotCanvas(QWidget):
         # Grid
         self._ax.grid(True, alpha=0.3, color=self.theme_colors()["grid"])
 
-        self._canvas.draw()
+        self._draw_with_label_avoidance()
 
     # =========================================================================
     # TPS Deformation Grid
@@ -1274,7 +1274,7 @@ class InteractivePlotCanvas(QWidget):
         if len(unique_groups) > 1:
             self._ax.legend(**self._legend_kwargs("upper right"))
 
-        self._canvas.draw()
+        self._draw_with_label_avoidance()
 
     # =========================================================================
     # Diversity Plotting Methods
@@ -1965,7 +1965,7 @@ class InteractivePlotCanvas(QWidget):
             self._ax.legend(**self._legend_kwargs("upper right"))
 
         self._figure.tight_layout()
-        self._canvas.draw()
+        self._draw_with_label_avoidance()
 
     def plot_dendrogram(self, result: Any, labels: list[str] | None = None) -> None:
         """Plot hierarchical clustering dendrogram."""
@@ -2427,95 +2427,102 @@ class InteractivePlotCanvas(QWidget):
         ys: np.ndarray,
         labels: list[str],
     ) -> None:
-        """Annotate points with a cheap iterative repel.
+        """Create point labels for post-render overlap avoidance.
 
-        ``adjustText`` is intentionally NOT a dependency. The algorithm
-        works in *pixel* space — every point is projected through the
-        axes transform, pairs whose bounding boxes overlap get pushed
-        apart vertically, and the pixel offsets are converted back to
-        data units so the annotation's ``xytext`` lands where the
-        viewport shows it. A handful of passes is enough to disentangle
-        the dense-cluster artefacts that broke the historic straight-
-        above placement (S19/S20/S21 stacking).
-
-        ``ha="center"`` so the offset stays symmetric.
+        The actual bounding boxes are not stable until the axes transform
+        and layout have been drawn.  Keep the initial placement simple and
+        mark these annotations so :meth:`_draw_with_label_avoidance` can
+        separate them using the final renderer geometry.
         """
         if len(xs) == 0:
             return
-        n = len(xs)
-
-        # Project every (finite) point to display pixels. Skip non-finite
-        # points — they cannot be hit-tested anyway and would crash the
-        # transform.
-        finite_mask = np.isfinite(xs) & np.isfinite(ys)
-        if not np.any(finite_mask):
-            return
-        pix = self._ax.transData.transform
-        inv = self._ax.transData.inverted().transform
-        pts_pix: list[tuple[float, float]] = []
-        for i in range(n):
-            if finite_mask[i]:
-                pts_pix.append(pix((float(xs[i]), float(ys[i]))))
-            else:
-                pts_pix.append((0.0, 0.0))
-
-        # Pixel-space repel. Threshold is roughly "two labels worth of
-        # vertical space" (12 px) and "a short label's width" (30 px).
-        offsets_px = np.zeros((n, 2), dtype=float)
-        for _pass in range(8):
-            moved = False
-            for i in range(n):
-                if not finite_mask[i]:
-                    continue
-                for j in range(i + 1, n):
-                    if not finite_mask[j]:
-                        continue
-                    dx = pts_pix[j][0] - pts_pix[i][0] + (offsets_px[j, 0] - offsets_px[i, 0])
-                    dy = pts_pix[j][1] - pts_pix[i][1] + (offsets_px[j, 1] - offsets_px[i, 1])
-                    if abs(dx) > 30:
-                        continue
-                    if abs(dy) < 12:
-                        # Push j above i (downward in screen space).
-                        offsets_px[j, 1] = offsets_px[i, 1] + 12
-                        moved = True
-            if not moved:
-                break
-
-        for i in range(n):
-            if not finite_mask[i]:
+        for index, (x, y) in enumerate(zip(xs, ys, strict=False)):
+            if not (np.isfinite(x) and np.isfinite(y)):
                 continue
-            x = float(xs[i])
-            y = float(ys[i])
-            if offsets_px[i, 0] == 0 and offsets_px[i, 1] == 0:
-                # No dodge needed — keep the historic "straight above"
-                # placement so a single label looks identical to the
-                # pre-fix canvas.
-                self._ax.annotate(
-                    labels[i],
-                    (x, y),
-                    fontsize=8,
-                    alpha=0.8,
-                    ha="center",
-                    va="bottom",
-                    xytext=(0, 4),
-                    textcoords="offset points",
-                )
-                continue
-            # Convert the pixel dodge back into data units. Annotate's
-            # ``xytext`` is in data coords here so the offset stays put
-            # even when the user zooms or pans.
-            target_x, target_y = inv((pts_pix[i][0] + offsets_px[i, 0], pts_pix[i][1] + offsets_px[i, 1]))
-            va = "center"
-            self._ax.annotate(
-                labels[i],
-                (target_x, target_y),
+            annotation = self._ax.annotate(
+                labels[index],
+                (float(x), float(y)),
                 fontsize=8,
                 alpha=0.8,
                 ha="center",
-                va=va,
-                xytext=(0, 0),
-                textcoords="data",
+                va="bottom",
+                xytext=(0, 4),
+                textcoords="offset points",
             )
+            annotation._paleoast_point_label = True
+
+    def _draw_with_label_avoidance(self) -> None:
+        """Draw the final plot, then separate point labels by real bboxes."""
+        self._canvas.draw()
+        annotations = [text for text in self._ax.texts if getattr(text, "_paleoast_point_label", False)]
+        if len(annotations) < 2:
+            return
+
+        renderer = self._canvas.get_renderer()
+        axes_box = self._ax.get_window_extent(renderer)
+        pixels_per_point = self._figure.dpi / 72.0
+        offsets_px = [np.array(annotation.get_position(), dtype=float) * pixels_per_point for annotation in annotations]
+
+        def clamp_to_axes(box):
+            """Keep a label's complete box inside the visible plot area."""
+            shift_x = 0.0
+            shift_y = 0.0
+            if box.x0 < axes_box.x0:
+                shift_x = axes_box.x0 - box.x0
+            elif box.x1 > axes_box.x1:
+                shift_x = axes_box.x1 - box.x1
+            if box.y0 < axes_box.y0:
+                shift_y = axes_box.y0 - box.y0
+            elif box.y1 > axes_box.y1:
+                shift_y = axes_box.y1 - box.y1
+            return box.translated(shift_x, shift_y)
+
+        boxes = [text.get_window_extent(renderer) for text in annotations]
+        for _pass in range(12):
+            moved = False
+            for index, box in enumerate(boxes):
+                clamped = clamp_to_axes(box)
+                shift_x = clamped.x0 - box.x0
+                shift_y = clamped.y0 - box.y0
+                if shift_x or shift_y:
+                    offsets_px[index] += (shift_x, shift_y)
+                    boxes[index] = clamped
+                    moved = True
+            for first_index in range(len(annotations)):
+                for second_index in range(first_index + 1, len(annotations)):
+                    if not boxes[first_index].overlaps(boxes[second_index]):
+                        continue
+                    if boxes[first_index].y0 <= boxes[second_index].y0:
+                        lower_index, upper_index = first_index, second_index
+                    else:
+                        lower_index, upper_index = second_index, first_index
+                    lower_box = boxes[lower_index]
+                    upper_box = boxes[upper_index]
+                    overlap_pixels = min(lower_box.y1, upper_box.y1) - max(lower_box.y0, upper_box.y0)
+                    if overlap_pixels <= 0:
+                        continue
+                    required_shift = overlap_pixels + 2.0
+                    if axes_box.y1 - upper_box.y1 < required_shift:
+                        moves = ((upper_index, -required_shift),)
+                    elif lower_box.y0 - axes_box.y0 < required_shift:
+                        moves = ((lower_index, required_shift),)
+                    else:
+                        half_shift = required_shift / 2.0
+                        moves = ((lower_index, -half_shift), (upper_index, half_shift))
+                    for annotation_index, shift in moves:
+                        offsets_px[annotation_index][1] += shift
+                        boxes[annotation_index] = boxes[annotation_index].translated(0, shift)
+                    moved = True
+            if not moved:
+                break
+
+        # Keep the anchors in offset points.  Converting an unnecessary dodge
+        # to data coordinates made the offset grow with zoom and pushed labels
+        # outside the axes; a screen-space offset stays attached to its point.
+        for annotation, offset in zip(annotations, offsets_px, strict=False):
+            annotation.set_anncoords("offset points")
+            annotation.set_position((float(offset[0] / pixels_per_point), float(offset[1] / pixels_per_point)))
+        self._canvas.draw()
 
     # =========================================================================
     # Interaction Methods

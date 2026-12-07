@@ -112,6 +112,7 @@ py-modules = ["main", "plot_export"]
 # ``stratigraphy/astronomy.py`` (``load_astronomical_solution``).
 # ``stratigraphy/*.txt`` is the LR04 benthic d18O stack consumed by
 # ``stratigraphy/lr04.py`` (``load_lr04_stack``).
+"config" = ["assets/*.svg"]
 "data" = ["examples/*", "golden/*", "astronomy/*.npz", "stratigraphy/*.txt"]
 
 [tool.setuptools.packages.find]

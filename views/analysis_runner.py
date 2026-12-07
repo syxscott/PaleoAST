@@ -71,6 +71,7 @@ from PyQt6.QtWidgets import (
     QDialog,
     QDoubleSpinBox,
     QFormLayout,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -79,6 +80,7 @@ from PyQt6.QtWidgets import (
     QListWidgetItem,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QSplitter,
     QVBoxLayout,
@@ -668,9 +670,13 @@ class AnalysisRunnerDialog(QDialog):
         self._description.setWordWrap(True)
         right.addWidget(self._description)
 
+        self._form_scroll = QScrollArea()
+        self._form_scroll.setWidgetResizable(True)
+        self._form_scroll.setFrameShape(QFrame.Shape.NoFrame)
         self._form_box = QGroupBox(_("Parameters"))
         self._form = QFormLayout(self._form_box)
-        right.addWidget(self._form_box)
+        self._form_scroll.setWidget(self._form_box)
+        right.addWidget(self._form_scroll, stretch=1)
 
         self._output = QPlainTextEdit()
         self._output.setReadOnly(True)
@@ -716,10 +722,13 @@ class AnalysisRunnerDialog(QDialog):
 
     def _on_select(self, current: QListWidgetItem | None, _previous: Any) -> None:
         """Rebuild the parameter form for the newly selected analysis."""
+        previous_widgets = [child for child in self._form_box.children() if isinstance(child, QWidget)]
         while self._form.count():
-            item = self._form.takeAt(0)
-            if item.widget() is not None:
-                item.widget().deleteLater()
+            self._form.takeAt(0)
+        for widget in previous_widgets:
+            widget.hide()
+            widget.setParent(None)
+            widget.deleteLater()
         self._specs = []
         if current is None:
             return
@@ -742,6 +751,7 @@ class AnalysisRunnerDialog(QDialog):
                 )
             else:
                 self._form.addRow(spec.name, widget)
+        self._form_scroll.verticalScrollBar().setValue(0)
 
     def _build_widget(self, spec: ParameterSpec) -> QWidget:
         """One widget per parameter kind."""
