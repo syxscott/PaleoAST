@@ -45,6 +45,7 @@ docs/superpowers/
 # uv cache / environment-specific lock files are NOT ignored
 # intentionally: lockfile keeps dependencies reproducible.
 .claude/worktrees/
+.worktrees/
 reconstruction_debug.png
 
 # Generated WiX fragment: rewritten from dist/PaleoAST by
