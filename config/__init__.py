@@ -11,14 +11,8 @@ Author: PaleoAST Development Team
 version: 1.1.2
 """
 
-from .colors import (
-    ACCENT_COLOR,
-    CHART_COLORS,
-    CHART_MARKERS,
-    COLORBLIND_FRIENDLY_PALETTE,
-    PRIMARY_COLOR,
-    SECONDARY_COLOR,
-)
+from typing import Any
+
 from .constants import (
     APP_AUTHOR,
     APP_DESCRIPTION,
@@ -76,3 +70,28 @@ __all__ = [
     "register_translations",
     "set_language",
 ]
+
+_COLOR_EXPORTS = frozenset(
+    {
+        "ACCENT_COLOR",
+        "CHART_COLORS",
+        "CHART_MARKERS",
+        "COLORBLIND_FRIENDLY_PALETTE",
+        "PRIMARY_COLOR",
+        "SECONDARY_COLOR",
+    }
+)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _COLOR_EXPORTS:
+        from . import colors
+
+        value = getattr(colors, name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))
