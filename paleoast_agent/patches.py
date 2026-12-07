@@ -1,0 +1,224 @@
+from __future__ import annotations
+
+import os
+import re
+from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import Any
+
+from .errors import AgentError
+from .hashing import hash_file
+from .jsoncodec import loads_strict
+from .paths import checked_project_path, ensure_tree_within_root
+from .project import ProjectStore
+from .snapshots import SnapshotService, checked_identifier
+
+PATCH_FORMAT = "paleoast_patch_v1"
+_SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+_SHA256 = re.compile(r"^[0-9a-f]{64}$")
+_ALLOWED_OPS = {"add", "modify", "delete"}
+_RUN_SUMMARY_FIELDS = ("run_id", "analysis", "status", "summary", "warnings", "error")
+
+
+def safe_relative_path(value: str) -> Path:
+    if not isinstance(value, str):
+        raise AgentError("path_escape", "Patch paths must be safe project-relative paths")
+    path = PurePosixPath(value)
+    windows = PureWindowsPath(value)
+    if (
+        not value
+        or value == "."
+        or path.is_absolute()
+        or windows.is_absolute()
+        or windows.drive
+        or ".." in path.parts
+        or "\\" in value
+        or chr(0) in value
+    ):
+        raise AgentError("path_escape", "Patch paths must be safe project-relative paths")
+    return Path(*path.parts)
+
+
+def _is_sha256(value: Any) -> bool:
+    return isinstance(value, str) and _SHA256.fullmatch(value) is not None
+
+
+class PatchService:
+    @staticmethod
+    def create(project_root: Path, base_snapshot_id: str, working_snapshot_id: str, patch_id: str) -> dict[str, Any]:
+        if not isinstance(patch_id, str) or not _SAFE_ID.fullmatch(patch_id):
+            raise AgentError("invalid_identifier", "Invalid patch identifier")
+        store = ProjectStore(project_root)
+        patch_path = checked_project_path(store.root, Path("patches") / f"{patch_id}.json")
+        if patch_path.exists() or patch_path.is_symlink():
+            raise AgentError("patch_exists", f"Patch already exists: {patch_id}")
+        base_id = checked_identifier(base_snapshot_id)
+        working_id = checked_identifier(working_snapshot_id)
+        base = checked_project_path(store.root, Path("snapshots") / base_id)
+        working = checked_project_path(store.root, Path("snapshots") / working_id)
+        if not base.is_dir() or not working.is_dir():
+            raise AgentError("snapshot_not_found", "Base or working snapshot is missing")
+        ensure_tree_within_root(base)
+        ensure_tree_within_root(working)
+        base_files = {path.relative_to(base).as_posix(): path for path in base.rglob("*") if path.is_file()}
+        working_files = {path.relative_to(working).as_posix(): path for path in working.rglob("*") if path.is_file()}
+        changes: list[dict[str, Any]] = []
+        for relative in sorted(set(base_files) | set(working_files)):
+            if relative in {"audit.jsonl", "agent-bridge.json"} or relative.startswith(
+                (".paleoast/", "snapshots/", "patches/")
+            ):
+                continue
+            safe_relative_path(relative)
+            if relative not in working_files:
+                changes.append({"op": "delete", "path": relative, "sha256": hash_file(base_files[relative])})
+            elif relative not in base_files:
+                changes.append({"op": "add", "path": relative, "sha256": hash_file(working_files[relative])})
+            else:
+                base_hash = hash_file(base_files[relative])
+                working_hash = hash_file(working_files[relative])
+                if base_hash != working_hash:
+                    changes.append({"op": "modify", "path": relative, "sha256": working_hash})
+        matrix_path = checked_project_path(working, "data/matrix.json")
+        if not matrix_path.is_file():
+            raise AgentError("snapshot_not_found", "Working snapshot matrix is missing")
+        patch = {
+            "format": PATCH_FORMAT,
+            "patch_id": patch_id,
+            "base_snapshot_id": base_id,
+            "working_snapshot_id": working_id,
+            "base_hash": SnapshotService(store).hash(base_id),
+            "input_hash": hash_file(matrix_path),
+            "changes": changes,
+        }
+        ProjectStore.write_json(patch_path, patch)
+        return patch
+
+    @staticmethod
+    def preview(project_root: Path, patch_id: str) -> dict[str, Any]:
+        store = ProjectStore(project_root)
+        patch = PatchService._load(store.root, patch_id)
+        runs: list[dict[str, Any]] = []
+        figures: list[str] = []
+        warnings: list[str] = []
+        working_root = checked_project_path(store.root, Path("snapshots") / patch["working_snapshot_id"])
+        if not working_root.is_dir():
+            raise AgentError("snapshot_not_found", "Working snapshot is missing")
+        for change in patch["changes"]:
+            relative = safe_relative_path(change["path"])
+            source = checked_project_path(working_root, relative)
+            if change["op"] == "delete":
+                continue
+            if not source.is_file():
+                PatchService._raise_content_mismatch(relative.as_posix(), change["sha256"], None)
+            if change["path"].startswith("results/") and change["path"].endswith(".json"):
+                run = loads_strict(source.read_text(encoding="utf-8"))
+                if not isinstance(run, dict):
+                    raise AgentError("invalid_patch", "Patch run result must be an object")
+                run_warnings = run.get("warnings", [])
+                if isinstance(run_warnings, list):
+                    warnings.extend(str(item) for item in run_warnings)
+                runs.append({field: run.get(field) for field in _RUN_SUMMARY_FIELDS})
+            if change["path"].startswith("figures/"):
+                figures.append(change["path"])
+        return {
+            "patch_id": patch_id,
+            "base_snapshot_id": patch["base_snapshot_id"],
+            "working_snapshot_id": patch["working_snapshot_id"],
+            "base_hash": patch["base_hash"],
+            "changes": patch["changes"],
+            "runs": runs,
+            "figures": figures,
+            "warnings": warnings,
+        }
+
+    @staticmethod
+    def validate(project_root: Path, patch_id: str, current_hash: str | None = None) -> dict[str, Any]:
+        store = ProjectStore(project_root)
+        patch = PatchService._load(store.root, patch_id)
+        snapshots = SnapshotService(store)
+        actual_base_hash = snapshots.hash(patch["base_snapshot_id"])
+        if actual_base_hash != patch["base_hash"]:
+            raise AgentError(
+                "baseline_conflict",
+                "Base snapshot differs from the patch baseline",
+                {"expected_hash": patch["base_hash"], "actual_hash": actual_base_hash},
+            )
+        actual_hash = current_hash if current_hash is not None else store.hash()
+        if actual_hash != patch["base_hash"]:
+            raise AgentError(
+                "baseline_conflict",
+                "Current project differs from the patch baseline",
+                {"expected_hash": patch["base_hash"], "actual_hash": actual_hash},
+            )
+        base = checked_project_path(store.root, Path("snapshots") / patch["base_snapshot_id"])
+        working = checked_project_path(store.root, Path("snapshots") / patch["working_snapshot_id"])
+        if not working.is_dir():
+            raise AgentError("snapshot_not_found", "Working snapshot is missing")
+        matrix_path = checked_project_path(working, "data/matrix.json")
+        PatchService._verify_hash(matrix_path, patch["input_hash"], "data/matrix.json")
+        for change in patch["changes"]:
+            relative = safe_relative_path(change["path"])
+            source_root = base if change["op"] == "delete" else working
+            source = checked_project_path(source_root, relative)
+            PatchService._verify_hash(source, change["sha256"], relative.as_posix())
+        return {"valid": True, "patch_id": patch_id, "current_hash": actual_hash}
+
+    @staticmethod
+    def _verify_hash(source: Path, expected_hash: str, relative: str) -> None:
+        actual_hash = hash_file(source) if source.is_file() else None
+        if actual_hash != expected_hash:
+            PatchService._raise_content_mismatch(relative, expected_hash, actual_hash)
+
+    @staticmethod
+    def _raise_content_mismatch(relative: str, expected_hash: str, actual_hash: str | None) -> None:
+        raise AgentError(
+            "patch_content_mismatch",
+            f"Patch content hash mismatch: {relative}",
+            {"path": relative, "expected_hash": expected_hash, "actual_hash": actual_hash},
+        )
+
+    @staticmethod
+    def _load(root: Path, patch_id: str) -> dict[str, Any]:
+        if not isinstance(patch_id, str) or not _SAFE_ID.fullmatch(patch_id):
+            raise AgentError("invalid_identifier", "Invalid patch identifier")
+        patch_path = checked_project_path(root, Path("patches") / f"{patch_id}.json")
+        try:
+            text = patch_path.read_text(encoding="utf-8")
+        except FileNotFoundError as exc:
+            raise AgentError("patch_not_found", f"Unknown patch: {patch_id}") from exc
+        except UnicodeDecodeError as exc:
+            raise AgentError("invalid_patch", "Patch file is not valid UTF-8") from exc
+        try:
+            patch = loads_strict(text)
+        except AgentError as exc:
+            if exc.code == "invalid_json":
+                raise AgentError("invalid_patch", "Patch file is not valid JSON") from exc
+            raise
+        if not isinstance(patch, dict):
+            raise AgentError("invalid_patch", "Patch payload must be an object")
+        if patch.get("format") != PATCH_FORMAT:
+            raise AgentError("invalid_patch", "Unsupported patch format")
+        required = {"patch_id", "base_snapshot_id", "working_snapshot_id", "base_hash", "input_hash", "changes"}
+        if not required <= set(patch):
+            raise AgentError("invalid_patch", "Patch payload is incomplete")
+        if patch["patch_id"] != patch_id:
+            raise AgentError("invalid_patch", "Patch identifier does not match the requested identifier")
+        checked_identifier(patch["base_snapshot_id"])
+        checked_identifier(patch["working_snapshot_id"])
+        if not _is_sha256(patch["base_hash"]) or not _is_sha256(patch["input_hash"]):
+            raise AgentError("invalid_patch", "Patch hashes must be lowercase SHA-256 hex digests")
+        if not isinstance(patch["changes"], list):
+            raise AgentError("invalid_patch", "Patch changes must be a list")
+        seen_paths: set[str] = set()
+        for change in patch["changes"]:
+            if not isinstance(change, dict) or not {"op", "path", "sha256"} <= set(change):
+                raise AgentError("invalid_patch", "Each patch change must include op, path, and sha256")
+            if not isinstance(change["op"], str) or change["op"] not in _ALLOWED_OPS:
+                raise AgentError("invalid_patch", "Patch change operation is not supported")
+            relative = safe_relative_path(change["path"])
+            path_key = os.path.normcase(relative.as_posix())
+            if path_key in seen_paths:
+                raise AgentError("invalid_patch", "Patch change paths must be unique")
+            seen_paths.add(path_key)
+            if not _is_sha256(change["sha256"]):
+                raise AgentError("invalid_patch", "Patch change hashes must be lowercase SHA-256 hex digests")
+        return patch

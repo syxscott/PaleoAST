@@ -306,20 +306,41 @@ def test_unexpected_execution_failure_uses_execution_exit_code(tmp_path, capsys,
     assert_typed_error(capsys, "tool_error")
 
 
-@pytest.mark.parametrize(
-    ("action", "extra"),
-    [
-        ("create", ["--base", "base_001", "--work", "agent_001"]),
-        ("preview", []),
-    ],
-)
-def test_patch_create_and_preview_report_temporary_unavailability(tmp_path, capsys, action, extra):
-    root = make_project(tmp_path)
+def test_patch_create_and_preview_emit_json(tmp_path, capsys):
+    work = make_working_project(tmp_path)
+    root = work.parent.parent
+    (work / "results" / "run_001.json").write_text(
+        json.dumps(
+            {
+                "run_id": "run_001",
+                "analysis": "pca",
+                "status": "succeeded",
+                "summary": "PCA complete",
+                "warnings": [],
+                "error": None,
+            }
+        ),
+        encoding="utf-8",
+    )
 
-    exit_code = main(["patch", action, "--root", str(root), "--id", "patch_001", *extra])
+    exit_code = main(
+        ["patch", "create", "--root", str(root), "--base", "base_001", "--work", "agent_001", "--id", "patch_001"]
+    )
+    assert exit_code == 0
+    streams = capsys.readouterr()
+    assert streams.err == ""
+    created = json.loads(streams.out)
+    assert created["patch_id"] == "patch_001"
+    assert ("add", "results/run_001.json") in {(item["op"], item["path"]) for item in created["changes"]}
 
-    assert exit_code == 1
-    assert_typed_error(capsys, "patch_unavailable")
+    exit_code = main(["patch", "preview", "--root", str(root), "--id", "patch_001"])
+    assert exit_code == 0
+    streams = capsys.readouterr()
+    assert streams.err == ""
+    preview = json.loads(streams.out)
+    assert preview["patch_id"] == "patch_001"
+    assert preview["runs"][0]["status"] == "succeeded"
+    assert "data" not in preview["runs"][0]
 
 
 @pytest.mark.parametrize(

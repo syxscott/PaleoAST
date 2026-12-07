@@ -12,6 +12,7 @@ from .bridge_client import BridgeClient
 from .catalog import CatalogService
 from .errors import AgentError
 from .jsoncodec import loads_strict
+from .patches import PatchService
 from .paths import checked_project_path
 from .project import ProjectStore
 from .snapshots import SnapshotService, checked_identifier
@@ -107,14 +108,6 @@ def _working_snapshot(root: Path, working_id: str) -> Path:
     return checked_project_path(ProjectStore(root).root, Path("snapshots") / identifier)
 
 
-def _patch_service():
-    try:
-        from .patches import PatchService
-    except ImportError as exc:
-        raise AgentError("patch_unavailable", "Patch service is not available yet") from exc
-    return PatchService
-
-
 def _dispatch(args: argparse.Namespace) -> Any:
     if args.command == "project" and args.action == "inspect":
         return ProjectStore(args.root).summary()
@@ -139,9 +132,9 @@ def _dispatch(args: argparse.Namespace) -> Any:
         records = AnalysisService().run_workflow(working, recipe["steps"], args.seed)
         return [record.to_dict() for record in records]
     if args.command == "patch" and args.action == "create":
-        return _patch_service().create(args.root, args.base, args.work, args.id)
+        return PatchService.create(args.root, args.base, args.work, args.id)
     if args.command == "patch" and args.action == "preview":
-        return _patch_service().preview(args.root, args.id)
+        return PatchService.preview(args.root, args.id)
     if args.command == "patch" and args.action == "request-apply":
         return BridgeClient(args.root).request("request_apply_patch", {"patch_id": args.id})
     if args.command == "patch" and args.action == "request-rollback":
