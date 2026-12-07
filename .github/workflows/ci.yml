@@ -80,23 +80,23 @@ jobs:
           QT_QPA_PLATFORM: offscreen
           MPLBACKEND: Agg
         run: pytest tests/paleoast_agent/ -p no:cacheprovider --tb=short
-      # Keep Qt suites in separate processes: Bridge and dialog tests trigger a
-      # native Qt lifecycle crash when combined on Windows.
-      - name: Run Agent Bridge tests
+      # Bridge and dialog tests share QApplication in the full suite; keep
+      # the same lifecycle in the dedicated Agent job to catch native Qt regressions.
+      - name: Run Agent Bridge and dialog tests
         env:
           QT_QPA_PLATFORM: offscreen
           MPLBACKEND: Agg
-        run: pytest tests/views/test_agent_bridge.py -p no:cacheprovider --tb=short
-      - name: Run Agent dialog tests
-        env:
-          QT_QPA_PLATFORM: offscreen
-          MPLBACKEND: Agg
-        run: pytest tests/views/test_agent_dialogs.py -p no:cacheprovider --tb=short
+        run: pytest tests/views/test_agent_bridge.py tests/views/test_agent_dialogs.py -p no:cacheprovider --tb=short
       - name: Run main window Agent wiring tests
         env:
           QT_QPA_PLATFORM: offscreen
           MPLBACKEND: Agg
         run: pytest tests/controllers/test_main_window_wiring.py -p no:cacheprovider --tb=short
+      - name: Run headless Agent smoke
+        env:
+          QT_QPA_PLATFORM: offscreen
+          MPLBACKEND: Agg
+        run: python scripts/agent_smoke.py
       - run: paleoast-agent --help
       - run: paleoast-agent-mcp --help
 

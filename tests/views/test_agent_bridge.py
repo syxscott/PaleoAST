@@ -10,8 +10,10 @@ import pytest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("MPLBACKEND", "Agg")
 
-from PyQt6.QtCore import QCoreApplication, QEventLoop, QTimer
+from PyQt6.QtCore import QEventLoop, Qt, QTimer
+from PyQt6.QtGui import QPixmap
 from PyQt6.QtNetwork import QTcpSocket
+from PyQt6.QtWidgets import QApplication
 
 from models.data_matrix import DataMatrix
 from paleoast_agent.analysis import AnalysisService
@@ -26,7 +28,15 @@ from views.agent_bridge import MAX_REQUEST_LINE_BYTES, AgentBridgeServer
 
 @pytest.fixture(scope="module")
 def app():
-    return QCoreApplication.instance() or QCoreApplication([])
+    application = QApplication.instance() or QApplication([])
+    assert isinstance(application, QApplication)
+    return application
+
+
+def test_bridge_application_supports_widgets(app):
+    pixmap = QPixmap(2, 2)
+    pixmap.fill(Qt.GlobalColor.red)
+    assert not pixmap.isNull()
 
 
 def _project(tmp_path, matrix=None):
