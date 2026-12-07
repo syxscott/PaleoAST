@@ -1,0 +1,403 @@
+from __future__ import annotations
+
+import json
+import os
+from contextlib import contextmanager
+
+import numpy as np
+import pytest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+os.environ.setdefault("MPLBACKEND", "Agg")
+
+from PyQt6.QtCore import QCoreApplication, QEventLoop, QTimer
+from PyQt6.QtNetwork import QTcpSocket
+
+from models.data_matrix import DataMatrix
+from paleoast_agent.analysis import AnalysisService
+from paleoast_agent.artifacts import ArtifactService
+from paleoast_agent.errors import AgentError
+from paleoast_agent.patches import PatchService
+from paleoast_agent.project import ProjectStore
+from paleoast_agent.snapshots import SnapshotService
+from views.agent_bridge import MAX_REQUEST_LINE_BYTES, AgentBridgeServer
+
+
+@pytest.fixture(scope="module")
+def app():
+    return QCoreApplication.instance() or QCoreApplication([])
+
+
+def _project(tmp_path, matrix=None):
+    root = tmp_path / "demo"
+    if matrix is None:
+        matrix = DataMatrix([[1.0, 2.0]], col_labels=["x", "y"])
+    ProjectStore(root).create(name="demo", matrix=matrix)
+    return root, matrix
+
+
+def _patch_project(tmp_path):
+    matrix = DataMatrix([[1.0], [2.0]], col_labels=["x"])
+    root = tmp_path / "demo"
+    store = ProjectStore(root)
+    store.create(name="demo", matrix=matrix)
+    snapshots = SnapshotService(store)
+    snapshots.create("base_001")
+    work = snapshots.create_working_copy("base_001", "agent_001")
+    (work / "results" / "run_001.json").write_text('{"status":"succeeded"}', encoding="utf-8")
+    PatchService.create(root, "base_001", "agent_001", "agent_001")
+    return root, matrix
+
+
+@contextmanager
+def _running_bridge(root, matrix):
+    bridge = AgentBridgeServer(lambda: (matrix, {}))
+    bridge.start()
+    bridge.bind_project(root)
+    try:
+        yield bridge
+    finally:
+        bridge.close()
+
+
+def _request(bridge, method, params=None, token=None):
+    return bridge._handle_request(
+        {
+            "token": bridge.token if token is None else token,
+            "method": method,
+            "params": {} if params is None else params,
+        }
+    )
+
+
+def _connect_socket(app, bridge):
+    socket = QTcpSocket()
+    socket.connectToHost("127.0.0.1", bridge.port)
+    assert socket.waitForConnected(2000)
+    app.processEvents()
+    return socket
+
+
+def _wait_for(app, predicate, timeout_ms=2000):
+    loop = QEventLoop()
+    timer = QTimer()
+    timeout_timer = QTimer()
+    timer.setInterval(10)
+    timeout_timer.setSingleShot(True)
+
+    def poll():
+        app.processEvents()
+        if predicate():
+            loop.quit()
+
+    timer.timeout.connect(poll)
+    timeout_timer.timeout.connect(loop.quit)
+    timeout_timer.start(timeout_ms)
+    timer.start()
+    loop.exec()
+    timer.stop()
+    timeout_timer.stop()
+    return predicate()
+
+
+def _socket_request(app, socket, request):
+    socket.write(json.dumps(request).encode("utf-8") + b"\n")
+    assert socket.waitForBytesWritten(2000)
+    assert _wait_for(app, lambda: socket.bytesAvailable() > 0)
+    return json.loads(bytes(socket.readAll()).decode("utf-8").strip())
+
+
+def _audit_entries(root):
+    return [json.loads(line) for line in (root / "audit.jsonl").read_text(encoding="utf-8").splitlines()]
+
+
+def test_bridge_writes_connection_file_and_rejects_bad_token(app, tmp_path):
+    root, matrix = _project(tmp_path)
+    bridge = AgentBridgeServer(lambda: (matrix, {}))
+    info = bridge.start()
+    bridge.bind_project(root)
+    config_path = root / "agent-bridge.json"
+    try:
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        assert config["host"] == "127.0.0.1"
+        assert config["port"] == info["port"]
+        assert config["token"] == info["token"]
+        assert bridge._server.serverAddress().toString() == "127.0.0.1"
+        response = _request(bridge, "project_inspect", token="wrong")
+        assert response["ok"] is False
+        assert response["error"]["code"] == "unauthorized"
+    finally:
+        bridge.close()
+    assert not config_path.exists()
+
+
+def test_socket_protocol_rejects_bad_token_and_accepts_valid_request(app, tmp_path):
+    root, matrix = _project(tmp_path)
+    with _running_bridge(root, matrix) as bridge:
+        socket = _connect_socket(app, bridge)
+        try:
+            bad_response = _socket_request(
+                app,
+                socket,
+                {"token": "wrong", "method": "project_inspect", "params": {}},
+            )
+            assert bad_response["ok"] is False
+            assert bad_response["error"]["code"] == "unauthorized"
+
+            good_response = _socket_request(
+                app,
+                socket,
+                {"token": bridge.token, "method": "project_inspect", "params": {}},
+            )
+            assert good_response["ok"] is True
+            assert good_response["result"]["name"] == "demo"
+        finally:
+            socket.disconnectFromHost()
+
+
+def test_socket_malformed_json_returns_typed_error_and_closes(app, tmp_path):
+    root, matrix = _project(tmp_path)
+    with _running_bridge(root, matrix) as bridge:
+        socket = _connect_socket(app, bridge)
+        try:
+            socket.write(b"{not-json}\n")
+            assert socket.waitForBytesWritten(2000)
+            assert _wait_for(app, lambda: socket.bytesAvailable() > 0)
+            response = json.loads(bytes(socket.readAll()).decode("utf-8").strip())
+            assert response["ok"] is False
+            assert response["error"]["code"] == "invalid_json"
+            assert _wait_for(app, lambda: socket.state() == socket.SocketState.UnconnectedState)
+        finally:
+            socket.close()
+
+
+def test_socket_oversized_request_is_closed(app, tmp_path):
+    root, matrix = _project(tmp_path)
+    with _running_bridge(root, matrix) as bridge:
+        socket = _connect_socket(app, bridge)
+        try:
+            payload = b"x" * (MAX_REQUEST_LINE_BYTES + 1)
+            assert socket.write(payload) == len(payload)
+            assert _wait_for(app, lambda: socket.state() == socket.SocketState.UnconnectedState, 3000)
+        finally:
+            socket.close()
+
+
+@pytest.mark.parametrize("payload", [None, [], "request", 3])
+def test_invalid_request_shape_returns_invalid_request(app, tmp_path, payload):
+    root, matrix = _project(tmp_path)
+    with _running_bridge(root, matrix) as bridge:
+        response = bridge._handle_request(payload)
+        assert response["ok"] is False
+        assert response["error"]["code"] == "invalid_request"
+
+
+@pytest.mark.parametrize("token", [None, 123, ""])
+def test_missing_or_invalid_token_returns_unauthorized(app, tmp_path, token):
+    root, matrix = _project(tmp_path)
+    with _running_bridge(root, matrix) as bridge:
+        response = bridge._handle_request({"token": token, "method": "project_inspect", "params": {}})
+        assert response["ok"] is False
+        assert response["error"]["code"] == "unauthorized"
+
+
+@pytest.mark.parametrize(
+    ("method", "params"),
+    [
+        ("project_inspect", []),
+        ("preview_patch", {}),
+        ("preview_patch", {"patch_id": 3}),
+        ("request_apply_patch", {"patch_id": ""}),
+        ("approval_status", {}),
+        ("approval_status", {"approval_id": False}),
+    ],
+)
+def test_invalid_parameters_return_invalid_parameters(app, tmp_path, method, params):
+    root, matrix = _project(tmp_path)
+    with _running_bridge(root, matrix) as bridge:
+        response = _request(bridge, method, params)
+        assert response["ok"] is False
+        assert response["error"]["code"] == "invalid_parameters"
+
+
+def test_unbound_project_returns_project_not_bound(app, tmp_path):
+    matrix = DataMatrix([[1.0]], col_labels=["x"])
+    bridge = AgentBridgeServer(lambda: (matrix, {}))
+    bridge.start()
+    try:
+        response = _request(bridge, "project_inspect")
+        assert response["ok"] is False
+        assert response["error"]["code"] == "project_not_bound"
+    finally:
+        bridge.close()
+
+
+@pytest.mark.parametrize("method", ["missing_method", "export_project"])
+def test_unknown_and_gui_export_methods_are_not_exposed(app, tmp_path, method):
+    root, matrix = _project(tmp_path)
+    with _running_bridge(root, matrix) as bridge:
+        response = _request(bridge, method, {"project_root": str(root)})
+        assert response["ok"] is False
+        assert response["error"]["code"] == "unknown_method"
+
+
+def test_export_before_start_returns_bridge_not_listening(app, tmp_path):
+    matrix = DataMatrix([[1.0]], col_labels=["x"])
+    bridge = AgentBridgeServer(lambda: (matrix, {}))
+    with pytest.raises(AgentError) as caught:
+        bridge.export_project(tmp_path / "demo")
+    assert caught.value.code == "bridge_not_listening"
+
+
+def test_start_and_close_are_idempotent_and_closed_requests_are_typed(app, tmp_path):
+    matrix = DataMatrix([[1.0]], col_labels=["x"])
+    bridge = AgentBridgeServer(lambda: (matrix, {}))
+    first = bridge.start()
+    second = bridge.start()
+    assert first == second
+    bridge.close()
+    bridge.close()
+    response = _request(bridge, "project_inspect")
+    assert response["ok"] is False
+    assert response["error"]["code"] == "bridge_closed"
+
+
+def test_close_does_not_remove_another_bridge_connection_file(app, tmp_path):
+    root, matrix = _project(tmp_path)
+    bridge = AgentBridgeServer(lambda: (matrix, {}))
+    bridge.start()
+    bridge.bind_project(root)
+    config_path = root / "agent-bridge.json"
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    config["token"] = "another-bridge-token"
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+    bridge.close()
+    assert json.loads(config_path.read_text(encoding="utf-8"))["token"] == "another-bridge-token"
+
+
+def test_rebind_project_removes_previous_connection_file(app, tmp_path):
+    first_root, matrix = _project(tmp_path)
+    second_root = tmp_path / "second"
+    ProjectStore(second_root).create(name="second", matrix=matrix)
+    bridge = AgentBridgeServer(lambda: (matrix, {}))
+    bridge.start()
+    try:
+        bridge.bind_project(first_root)
+        bridge.bind_project(second_root)
+        assert not (first_root / "agent-bridge.json").exists()
+        config = json.loads((second_root / "agent-bridge.json").read_text(encoding="utf-8"))
+        assert config["project_root"] == str(second_root.resolve())
+        assert config["token"] == bridge.token
+    finally:
+        bridge.close()
+
+
+def test_apply_request_waits_for_user_approval(app, tmp_path):
+    root, matrix = _patch_project(tmp_path)
+    with _running_bridge(root, matrix) as bridge:
+        seen = []
+        updated = []
+        bridge.approval_requested.connect(lambda approval_id, preview: seen.append((approval_id, preview)))
+        bridge.project_updated.connect(lambda matrix, results: updated.append((matrix, results)))
+        response = _request(bridge, "request_apply_patch", {"patch_id": "agent_001"})
+        assert response["ok"] is True
+        assert response["result"]["status"] == "pending"
+        assert seen and not (root / "results" / "run_001.json").exists()
+
+        completed = bridge.complete_approval(response["result"]["approval_id"], True)
+        assert completed["status"] == "applied"
+        assert (root / "results" / "run_001.json").exists()
+        assert updated and "run_001" in updated[0][1]
+        assert updated[0][0] is not matrix
+        np.testing.assert_array_equal(updated[0][0].data, matrix.data)
+        approval_entry = next(entry for entry in _audit_entries(root) if entry["tool"] == "patch_apply")
+        assert approval_entry["approval_id"] == response["result"]["approval_id"]
+        assert approval_entry["status"] == "succeeded"
+
+
+def test_rollback_request_waits_for_user_approval(app, tmp_path):
+    root, matrix = _patch_project(tmp_path)
+    PatchService.apply(root, "agent_001", "approval_001")
+    with _running_bridge(root, matrix) as bridge:
+        seen = []
+        updated = []
+        bridge.approval_requested.connect(lambda approval_id, preview: seen.append((approval_id, preview)))
+        bridge.project_updated.connect(lambda matrix, results: updated.append((matrix, results)))
+        response = _request(bridge, "request_rollback_patch", {"patch_id": "agent_001"})
+        assert response["ok"] is True
+        assert seen and seen[0][1]["action"] == "rollback"
+        completed = bridge.complete_approval(response["result"]["approval_id"], True)
+        assert completed["status"] == "rolled_back"
+        assert not (root / "results" / "run_001.json").exists()
+        assert updated and updated[0][1] == {}
+        approval_entry = next(entry for entry in _audit_entries(root) if entry["tool"] == "patch_rollback")
+        assert approval_entry["approval_id"] == response["result"]["approval_id"]
+        assert approval_entry["status"] == "succeeded"
+
+
+def test_approval_rejection_is_audited_without_applying(app, tmp_path):
+    root, matrix = _patch_project(tmp_path)
+    with _running_bridge(root, matrix) as bridge:
+        response = _request(bridge, "request_apply_patch", {"patch_id": "agent_001"})
+        approval_id = response["result"]["approval_id"]
+        completed = bridge.complete_approval(approval_id, False)
+        assert completed["status"] == "rejected"
+        assert not (root / "results" / "run_001.json").exists()
+        approval_entry = next(entry for entry in _audit_entries(root) if entry["tool"] == "patch_approval")
+        assert approval_entry["approval_id"] == approval_id
+        assert approval_entry["status"] == "rejected"
+
+
+def test_approval_failure_is_audited_without_project_updated(app, tmp_path, monkeypatch):
+    root, matrix = _patch_project(tmp_path)
+
+    def fail_apply(project_root, patch_id, approval_id):
+        raise AgentError("apply_failed", "Simulated apply failure")
+
+    monkeypatch.setattr(PatchService, "apply", staticmethod(fail_apply))
+    with _running_bridge(root, matrix) as bridge:
+        updated = []
+        bridge.project_updated.connect(lambda matrix, results: updated.append((matrix, results)))
+        response = _request(bridge, "request_apply_patch", {"patch_id": "agent_001"})
+        approval_id = response["result"]["approval_id"]
+        completed = bridge.complete_approval(approval_id, True)
+        assert completed["status"] == "failed"
+        assert completed["error"]["code"] == "apply_failed"
+        assert updated == []
+        approval_entry = next(entry for entry in _audit_entries(root) if entry["tool"] == "patch_approval")
+        assert approval_entry["approval_id"] == approval_id
+        assert approval_entry["status"] == "failed"
+
+
+def test_audit_never_persists_bridge_token(app, tmp_path):
+    root, matrix = _project(tmp_path)
+    with _running_bridge(root, matrix) as bridge:
+        assert _request(bridge, "project_inspect")["ok"] is True
+        response = _request(bridge, bridge.token)
+        assert response["error"]["code"] == "unknown_method"
+        audit_text = (root / "audit.jsonl").read_text(encoding="utf-8")
+        assert bridge.token not in audit_text
+        assert bridge.token not in [entry["tool"] for entry in _audit_entries(root)]
+
+
+def test_gui_export_agent_run_apply_flow(app, tmp_path):
+    root = tmp_path / "demo"
+    matrix = DataMatrix([[1.0, 2.0], [3.0, 5.0], [4.0, 9.0]], col_labels=["x", "y"])
+    bridge = AgentBridgeServer(lambda: (matrix, {}))
+    bridge.start()
+    try:
+        exported = bridge.export_project(root)
+        assert exported["snapshot_id"] == "before_agent_001"
+        store = ProjectStore(root)
+        work = SnapshotService(store).create_working_copy("before_agent_001", "agent_001")
+        record = AnalysisService().run(work, "pca", {"n_components": 2})
+        ArtifactService().save(work, record, record.payload, ProjectStore(work).load().matrix)
+        PatchService.create(root, "before_agent_001", "agent_001", "agent_001")
+        requested = _request(bridge, "request_apply_patch", {"patch_id": "agent_001"})
+        assert requested["ok"] is True
+        applied = bridge.complete_approval(requested["result"]["approval_id"], True)
+        assert applied["status"] == "applied"
+        assert (root / "results" / f"{record.run_id}.json").exists()
+        assert (root / "figures" / f"{record.run_id}_pca_scores.png").exists()
+    finally:
+        bridge.close()

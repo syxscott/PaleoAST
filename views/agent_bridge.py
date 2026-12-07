@@ -1,0 +1,356 @@
+from __future__ import annotations
+
+import copy
+import json
+import secrets
+import threading
+import uuid
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from PyQt6.QtCore import QObject, pyqtSignal
+from PyQt6.QtNetwork import QHostAddress, QTcpServer, QTcpSocket
+
+from models.data_matrix import DataMatrix
+from paleoast_agent.audit import AuditLog
+from paleoast_agent.errors import AgentError
+from paleoast_agent.jsoncodec import loads_strict
+from paleoast_agent.patches import PatchService
+from paleoast_agent.project import ProjectStore
+from paleoast_agent.snapshots import SnapshotService
+
+MAX_REQUEST_LINE_BYTES = 1024 * 1024
+_ALLOWED_METHODS = {
+    "project_inspect",
+    "preview_patch",
+    "request_apply_patch",
+    "request_rollback_patch",
+    "approval_status",
+}
+
+
+class AgentBridgeServer(QObject):
+    approval_requested = pyqtSignal(str, dict)
+    project_updated = pyqtSignal(object, dict)
+
+    def __init__(
+        self,
+        project_provider: Callable[[], tuple[DataMatrix | None, dict[str, Any]]],
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._project_provider = project_provider
+        self._server = QTcpServer(self)
+        self._server.newConnection.connect(self._on_new_connection)
+        self._clients: dict[QTcpSocket, bytearray] = {}
+        self._project_root: Path | None = None
+        self._approvals: dict[str, dict[str, Any]] = {}
+        self._lock = threading.RLock()
+        self._closed = False
+        self.token = secrets.token_urlsafe(32)
+        self.port = 0
+
+    def start(self) -> dict[str, Any]:
+        with self._lock:
+            if self._server.isListening():
+                return self._connection_info()
+            if not self._server.listen(QHostAddress.SpecialAddress.LocalHost, 0):
+                raise AgentError("bridge_listen_failed", "GUI Bridge could not listen on loopback")
+            self._closed = False
+            self.port = self._server.serverPort()
+            return self._connection_info()
+
+    def bind_project(self, project_root: Path) -> None:
+        root = Path(project_root).resolve()
+        ProjectStore(root).load()
+        with self._lock:
+            ProjectStore.write_json(
+                root / "agent-bridge.json",
+                {
+                    "version": 1,
+                    "project_root": str(root),
+                    "host": "127.0.0.1",
+                    "port": self.port,
+                    "token": self.token,
+                },
+            )
+            previous_root = self._project_root
+            self._project_root = root
+            if previous_root is not None and previous_root != root:
+                self._remove_connection_file(previous_root)
+
+    def _connection_info(self) -> dict[str, Any]:
+        return {"host": "127.0.0.1", "port": self.port, "token": self.token}
+
+    def _on_new_connection(self) -> None:
+        while self._server.hasPendingConnections():
+            client = self._server.nextPendingConnection()
+            self._clients[client] = bytearray()
+            client.readyRead.connect(lambda socket=client: self._on_ready_read(socket))
+            client.disconnected.connect(lambda socket=client: self._clients.pop(socket, None))
+
+    def _on_ready_read(self, client: QTcpSocket) -> None:
+        buffer = self._clients.get(client)
+        if buffer is None:
+            return
+        while True:
+            newline = buffer.find(b"\n")
+            if newline >= 0:
+                if newline > MAX_REQUEST_LINE_BYTES:
+                    self._disconnect_client(client)
+                    return
+                line = bytes(buffer[:newline])
+                del buffer[: newline + 1]
+                response, close_after_response = self._response_for_line(line)
+                client.write(json.dumps(response, ensure_ascii=False, allow_nan=False).encode("utf-8") + b"\n")
+                client.flush()
+                if close_after_response:
+                    self._disconnect_client(client)
+                    return
+                if b"\n" in buffer:
+                    continue
+            if len(buffer) > MAX_REQUEST_LINE_BYTES:
+                self._disconnect_client(client)
+                return
+            if client.bytesAvailable() <= 0:
+                return
+            chunk = bytes(client.read(MAX_REQUEST_LINE_BYTES + 1 - len(buffer)))
+            if not chunk:
+                return
+            buffer.extend(chunk)
+
+    def _response_for_line(self, line: bytes) -> tuple[dict[str, Any], bool]:
+        try:
+            request = loads_strict(line.decode("utf-8"))
+        except UnicodeDecodeError:
+            return self._failure(AgentError("invalid_request", "Bridge request must be UTF-8 JSON")), True
+        except AgentError as exc:
+            return self._failure(exc), True
+        response = self._handle_request(request)
+        error_code = response.get("error", {}).get("code")
+        return response, error_code == "invalid_request"
+
+    def _disconnect_client(self, client: QTcpSocket) -> None:
+        self._clients.pop(client, None)
+        client.disconnectFromHost()
+
+    def _handle_request(self, request: Any) -> dict[str, Any]:
+        with self._lock:
+            if self._closed:
+                return self._failure(AgentError("bridge_closed", "GUI Bridge is closed"))
+            if not self._server.isListening():
+                return self._failure(AgentError("bridge_not_listening", "GUI Bridge is not listening"))
+            if not isinstance(request, dict):
+                return self._failure(AgentError("invalid_request", "Bridge request must be a JSON object"))
+            token = request.get("token")
+            if not isinstance(token, str) or not secrets.compare_digest(
+                token.encode("utf-8"), self.token.encode("utf-8")
+            ):
+                return self._failure(AgentError("unauthorized", "Invalid bridge token"))
+            method = request.get("method")
+            if not isinstance(method, str) or not method:
+                return self._failure(AgentError("invalid_request", "Bridge method must be a non-empty string"))
+            params = request.get("params", {})
+            if not isinstance(params, dict):
+                return self._failure(AgentError("invalid_parameters", "Bridge params must be a JSON object"))
+            audit_method = method if method in _ALLOWED_METHODS else "unknown_method"
+            try:
+                self._validate_method_params(method, params)
+                result = self._dispatch(method, params)
+            except Exception as exc:
+                error = self._error_dict(exc)
+                self._audit(audit_method, "failed", {"code": error["code"]})
+                return {"ok": False, "error": error}
+            self._audit(audit_method, "succeeded", {"params": self._audit_params(method, params)})
+            return {"ok": True, "result": result}
+
+    def _validate_method_params(self, method: str, params: dict[str, Any]) -> None:
+        if method not in _ALLOWED_METHODS:
+            raise AgentError("unknown_method", "Unknown bridge method")
+        if method == "project_inspect":
+            return
+        parameter_name = "approval_id" if method == "approval_status" else "patch_id"
+        value = params.get(parameter_name)
+        if not isinstance(value, str) or not value.strip():
+            raise AgentError("invalid_parameters", f"Bridge parameter {parameter_name} must be a non-empty string")
+
+    def _dispatch(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        if method == "project_inspect":
+            return self._store().summary()
+        if method == "preview_patch":
+            return PatchService.preview(self._store().root, params["patch_id"])
+        if method == "request_apply_patch":
+            return self._request_apply(params["patch_id"])
+        if method == "request_rollback_patch":
+            return self._request_rollback(params["patch_id"])
+        return self._approval_status(params["approval_id"])
+
+    def _audit(self, method: str, status: str, details: dict[str, Any]) -> None:
+        if self._project_root is not None:
+            AuditLog(self._project_root).record(method, "agent", status, details)
+
+    def _audit_params(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        if method == "project_inspect":
+            return {}
+        parameter_name = "approval_id" if method == "approval_status" else "patch_id"
+        return {parameter_name: params[parameter_name]}
+
+    def _store(self) -> ProjectStore:
+        if self._project_root is None:
+            raise AgentError("project_not_bound", "No project is bound to the GUI Bridge")
+        return ProjectStore(self._project_root)
+
+    def export_project(self, project_root: Path) -> dict[str, Any]:
+        with self._lock:
+            if not self._server.isListening():
+                raise AgentError("bridge_not_listening", "GUI Bridge is not listening")
+            return self._export_project(Path(project_root))
+
+    def _export_project(self, root: Path) -> dict[str, Any]:
+        matrix, initial_results = self._project_provider()
+        if matrix is None:
+            raise AgentError("no_data", "Load data before exporting an Agent project")
+        store = ProjectStore(root)
+        store.create(name=root.name, matrix=matrix, initial_results=initial_results)
+        self.bind_project(root)
+        SnapshotService(store).create("before_agent_001")
+        AuditLog(root).record("project_export", "gui", "succeeded", {"project_root": str(root)})
+        return {"project_root": str(root), "snapshot_id": "before_agent_001", "hash": store.hash()}
+
+    def _request_apply(self, patch_id: str) -> dict[str, Any]:
+        store = self._store()
+        preview = PatchService.preview(store.root, patch_id)
+        PatchService.validate(store.root, patch_id)
+        approval_id = uuid.uuid4().hex
+        gui_preview = {
+            **preview,
+            "action": "apply",
+            "project_root": str(store.root),
+            "working_snapshot_id": preview["working_snapshot_id"],
+        }
+        with self._lock:
+            self._approvals[approval_id] = {
+                "patch_id": patch_id,
+                "action": "apply",
+                "status": "pending",
+                "preview": copy.deepcopy(gui_preview),
+                "project_root": str(store.root),
+            }
+        self.approval_requested.emit(approval_id, gui_preview)
+        return {"approval_id": approval_id, "status": "pending"}
+
+    def _request_rollback(self, patch_id: str) -> dict[str, Any]:
+        store = self._store()
+        journal_path = store.root / ".paleoast" / "apply-journal.json"
+        if not journal_path.exists():
+            raise AgentError("patch_not_applied", "No applied patch is available for rollback")
+        journal = loads_strict(journal_path.read_text(encoding="utf-8"))
+        if not isinstance(journal, dict) or journal.get("patch_id") != patch_id or journal.get("status") != "applied":
+            raise AgentError("patch_not_applied", "The requested patch is not the active applied transaction")
+        backup_snapshot = journal.get("backup_snapshot")
+        if not isinstance(backup_snapshot, str) or not backup_snapshot:
+            raise AgentError("patch_not_applied", "The active applied transaction has no backup snapshot")
+        approval_id = uuid.uuid4().hex
+        preview = {
+            "action": "rollback",
+            "patch_id": patch_id,
+            "backup_snapshot": backup_snapshot,
+            "project_root": str(store.root),
+        }
+        with self._lock:
+            self._approvals[approval_id] = {
+                "patch_id": patch_id,
+                "action": "rollback",
+                "status": "pending",
+                "preview": copy.deepcopy(preview),
+                "project_root": str(store.root),
+            }
+        self.approval_requested.emit(approval_id, preview)
+        return {"approval_id": approval_id, "status": "pending"}
+
+    def _approval_status(self, approval_id: str) -> dict[str, Any]:
+        with self._lock:
+            approval = self._approvals.get(approval_id)
+            if approval is None:
+                raise AgentError("approval_not_found", "Unknown approval")
+            return copy.deepcopy(approval)
+
+    def complete_approval(self, approval_id: str, approved: bool) -> dict[str, Any]:
+        if not isinstance(approval_id, str) or type(approved) is not bool:
+            raise AgentError("invalid_parameters", "Approval completion requires an ID and a boolean decision")
+        with self._lock:
+            approval = self._approvals.get(approval_id)
+            if approval is None:
+                raise AgentError("approval_not_found", "Unknown approval")
+            if approval["status"] != "pending":
+                return copy.deepcopy(approval)
+            project_root = Path(approval["project_root"])
+            if not approved:
+                approval["status"] = "rejected"
+                AuditLog(project_root).record(
+                    "patch_approval",
+                    "gui",
+                    "rejected",
+                    {"patch_id": approval["patch_id"]},
+                    approval_id,
+                )
+                return copy.deepcopy(approval)
+            try:
+                if approval["action"] == "rollback":
+                    result = PatchService.rollback(project_root, approval["patch_id"], approval_id)
+                    approval["status"] = "rolled_back"
+                else:
+                    result = PatchService.apply(project_root, approval["patch_id"], approval_id)
+                    approval["status"] = "applied"
+            except Exception as exc:
+                approval["status"] = "failed"
+                approval["error"] = self._error_dict(exc)
+                AuditLog(project_root).record(
+                    "patch_approval",
+                    "gui",
+                    "failed",
+                    {"patch_id": approval["patch_id"], "code": approval["error"]["code"]},
+                    approval_id,
+                )
+                return copy.deepcopy(approval)
+            approval["result"] = result
+            store = ProjectStore(project_root)
+            project = store.load()
+            self.project_updated.emit(project.matrix, store.load_results())
+            return copy.deepcopy(approval)
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            for client in list(self._clients):
+                client.abort()
+            self._clients.clear()
+            self._server.close()
+            self.port = 0
+            if self._project_root is not None:
+                self._remove_connection_file(self._project_root)
+
+    def _remove_connection_file(self, project_root: Path) -> None:
+        config_path = project_root / "agent-bridge.json"
+        try:
+            config = loads_strict(config_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, AgentError):
+            return
+        if isinstance(config, dict) and config.get("token") == self.token:
+            try:
+                config_path.unlink()
+            except OSError:
+                pass
+
+    @staticmethod
+    def _failure(error: AgentError) -> dict[str, Any]:
+        return {"ok": False, "error": error.to_dict()}
+
+    @staticmethod
+    def _error_dict(exc: Exception) -> dict[str, Any]:
+        if isinstance(exc, AgentError):
+            return exc.to_dict()
+        return AgentError("bridge_error", str(exc) or "Unexpected GUI Bridge error").to_dict()
