@@ -17,9 +17,10 @@ import pytest
 
 from models.data_matrix import DataMatrix
 from paleoast_agent.errors import AgentError
-from paleoast_agent.jobs import JobManager, _Job
+from paleoast_agent.jobs import JobManager, _analysis_worker, _Job, _workflow_worker
 from paleoast_agent.project import ProjectStore
 from paleoast_agent.snapshots import SnapshotService
+from tests.paleoast_agent.figure_artifact_fixture import assert_figure_artifacts_not_blank, figure_artifact_plugin
 from tests.paleoast_agent.job_worker_fixture import (
     fail_worker,
     final_result_then_sleep_worker,
@@ -661,3 +662,47 @@ def test_jobs_import_is_qt_free_in_fresh_process() -> None:
     )
 
     assert completed.returncode == 0, completed.stderr
+
+
+class RecordingOutput:
+    def __init__(self) -> None:
+        self.items: list[dict[str, Any]] = []
+
+    def put(self, item: dict[str, Any]) -> None:
+        self.items.append(item)
+
+    def close(self) -> None:
+        pass
+
+    def join_thread(self) -> None:
+        pass
+
+
+def test_analysis_worker_saves_figure_artifacts_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = project(tmp_path)
+    output = RecordingOutput()
+
+    with figure_artifact_plugin(monkeypatch) as plugin:
+        _analysis_worker(str(root), "agent_001", plugin.analysis, {}, None, output)
+
+    result = output.items[-1]
+    assert result["status"] == "succeeded"
+    record = result["record"]
+    work = root / "snapshots" / "agent_001"
+    assert_figure_artifacts_not_blank(work, record["run_id"])
+    assert len(plugin.save_calls) == 1
+
+
+def test_workflow_worker_saves_figure_artifacts_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = project(tmp_path)
+    output = RecordingOutput()
+
+    with figure_artifact_plugin(monkeypatch) as plugin:
+        _workflow_worker(str(root), "agent_001", [{"analysis": plugin.analysis, "params": {}}], None, output)
+
+    result = output.items[-1]
+    assert result["status"] == "succeeded"
+    record = result["records"][0]
+    work = root / "snapshots" / "agent_001"
+    assert_figure_artifacts_not_blank(work, record["run_id"])
+    assert len(plugin.save_calls) == 1

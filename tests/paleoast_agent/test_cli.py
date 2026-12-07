@@ -8,12 +8,14 @@ import tomllib
 from pathlib import Path
 
 import pytest
+from setuptools import find_packages
 
 import paleoast_agent.cli as cli
 from models.data_matrix import DataMatrix
 from paleoast_agent.cli import main
 from paleoast_agent.project import ProjectStore
 from paleoast_agent.snapshots import SnapshotService
+from tests.paleoast_agent.figure_artifact_fixture import assert_figure_artifacts_not_blank, figure_artifact_plugin
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 ERROR_KEYS = {"code", "message", "details", "retryable", "traceback"}
@@ -436,3 +438,68 @@ def test_console_script_is_registered():
     pyproject = tomllib.loads((PROJECT_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
 
     assert pyproject["project"]["scripts"]["paleoast-agent"] == "paleoast_agent.cli:main"
+
+
+def test_cli_analysis_saves_figure_artifacts_once(tmp_path, capsys, monkeypatch):
+    work = make_working_project(tmp_path)
+
+    with figure_artifact_plugin(monkeypatch) as plugin:
+        exit_code = main(
+            [
+                "analysis",
+                "run",
+                "--root",
+                str(work.parent.parent),
+                "--work",
+                "agent_001",
+                "--analysis",
+                plugin.analysis,
+            ]
+        )
+
+    assert exit_code == 0
+    streams = capsys.readouterr()
+    assert streams.err == ""
+    payload = json.loads(streams.out)
+    assert_figure_artifacts_not_blank(work, payload["run_id"])
+    assert len(plugin.save_calls) == 1
+
+
+def test_cli_workflow_saves_figure_artifacts_once(tmp_path, capsys, monkeypatch):
+    work = make_working_project(tmp_path)
+
+    with figure_artifact_plugin(monkeypatch) as plugin:
+        recipe_path = work / "workflows" / "figure.json"
+        recipe_path.write_text(json.dumps({"steps": [{"analysis": plugin.analysis, "params": {}}]}), encoding="utf-8")
+        exit_code = main(
+            [
+                "workflow",
+                "run",
+                "--root",
+                str(work.parent.parent),
+                "--work",
+                "agent_001",
+                "--recipe",
+                "workflows/figure.json",
+            ]
+        )
+
+    assert exit_code == 0
+    streams = capsys.readouterr()
+    assert streams.err == ""
+    records = json.loads(streams.out)
+    assert_figure_artifacts_not_blank(work, records[0]["run_id"])
+    assert len(plugin.save_calls) == 1
+
+
+def test_agent_package_is_discoverable_for_non_editable_installs():
+    pyproject = tomllib.loads((PROJECT_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    discovery = pyproject["tool"]["setuptools"]["packages"]["find"]
+
+    packages = find_packages(
+        where=str(PROJECT_ROOT),
+        include=discovery["include"],
+        exclude=discovery["exclude"],
+    )
+
+    assert "paleoast_agent" in packages

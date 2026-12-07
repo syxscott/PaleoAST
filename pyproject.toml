@@ -133,6 +133,7 @@ include = [
     "models*",
     "morpho3d*",
     "morphometrics*",
+    "paleoast_agent*",
     "parsers*",
     "phylogenetics*",
     "plugins*",

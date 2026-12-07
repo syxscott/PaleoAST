@@ -13,7 +13,6 @@ from pathlib import Path
 from typing import Any
 
 from .analysis import AnalysisService
-from .artifacts import ArtifactService
 from .errors import AgentError
 from .project import ProjectStore
 from .snapshots import checked_identifier
@@ -57,8 +56,6 @@ def _analysis_worker(
         output.put({"type": "progress", "value": 0.1, "message": "analysis_started"})
         record = AnalysisService().run(working_root, analysis, params, seed)
         output.put({"type": "progress", "value": 0.8, "message": "analysis_finished"})
-        project = ProjectStore(working_root).load()
-        ArtifactService().save(working_root, record, record.payload, project.matrix)
         output.put({"type": "progress", "value": 1.0, "message": "artifacts_finished"})
         output.put({"status": "succeeded", "record": record.to_dict()})
     except Exception as exc:
@@ -79,15 +76,13 @@ def _workflow_worker(
     try:
         working_root = ProjectStore(Path(project_root)).root / "snapshots" / checked_identifier(working_snapshot_id)
 
-        def save_record(record: Any) -> None:
-            project = ProjectStore(working_root).load()
-            ArtifactService().save(working_root, record, record.payload, project.matrix)
+        def collect_record(record: Any) -> None:
             records.append(record.to_dict())
             output.put(
                 {"type": "progress", "value": len(records) / max(len(steps), 1), "message": "workflow_step_finished"}
             )
 
-        AnalysisService().run_workflow(working_root, steps, seed, on_record=save_record)
+        AnalysisService().run_workflow(working_root, steps, seed, on_record=collect_record)
         output.put({"status": "succeeded", "records": records})
     except Exception as exc:
         output.put({"status": "failed", "error": _error_payload(exc), "records": records})

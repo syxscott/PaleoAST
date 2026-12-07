@@ -7,7 +7,6 @@ from pathlib import Path
 from typing import Any
 
 from .analysis import AnalysisService
-from .artifacts import ArtifactService
 from .audit import audited_call
 from .bridge_client import BridgeClient
 from .catalog import CatalogService
@@ -130,8 +129,6 @@ def _dispatch(args: argparse.Namespace) -> Any:
         params = loads_strict(args.params)
         working = _working_snapshot(args.root, args.work)
         record = AnalysisService().run(working, args.analysis, params, args.seed)
-        project = ProjectStore(working).load()
-        ArtifactService().save(working, record, record.payload, project.matrix)
         return record.to_dict()
     if args.command == "workflow" and args.action == "run":
         working = _working_snapshot(args.root, args.work)
@@ -139,13 +136,7 @@ def _dispatch(args: argparse.Namespace) -> Any:
         recipe = loads_strict(recipe_path.read_text(encoding="utf-8"))
         if not isinstance(recipe, dict) or not isinstance(recipe.get("steps"), list):
             raise AgentError("invalid_workflow", "Workflow recipe must be an object with a list of steps")
-        project = ProjectStore(working).load()
-        records = AnalysisService().run_workflow(
-            working,
-            recipe["steps"],
-            args.seed,
-            on_record=lambda record: ArtifactService().save(working, record, record.payload, project.matrix),
-        )
+        records = AnalysisService().run_workflow(working, recipe["steps"], args.seed)
         return [record.to_dict() for record in records]
     if args.command == "patch" and args.action == "create":
         return _patch_service().create(args.root, args.base, args.work, args.id)
