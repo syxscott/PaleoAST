@@ -16,6 +16,7 @@ from PyQt6.QtNetwork import QTcpSocket
 from models.data_matrix import DataMatrix
 from paleoast_agent.analysis import AnalysisService
 from paleoast_agent.artifacts import ArtifactService
+from paleoast_agent.audit import AuditLog
 from paleoast_agent.errors import AgentError
 from paleoast_agent.patches import PatchService
 from paleoast_agent.project import ProjectStore
@@ -378,6 +379,123 @@ def test_audit_never_persists_bridge_token(app, tmp_path):
         audit_text = (root / "audit.jsonl").read_text(encoding="utf-8")
         assert bridge.token not in audit_text
         assert bridge.token not in [entry["tool"] for entry in _audit_entries(root)]
+
+
+def test_rebind_rejects_pending_approval_without_mutating_old_project(app, tmp_path):
+    first_root, matrix = _patch_project(tmp_path)
+    second_root = tmp_path / "second"
+    ProjectStore(second_root).create(name="second", matrix=matrix)
+    bridge = AgentBridgeServer(lambda: (matrix, {}))
+    bridge.start()
+    updated = []
+    bridge.project_updated.connect(lambda matrix, results: updated.append((matrix, results)))
+    try:
+        bridge.bind_project(first_root)
+        response = _request(bridge, "request_apply_patch", {"patch_id": "agent_001"})
+        approval_id = response["result"]["approval_id"]
+        bridge.bind_project(second_root)
+
+        with pytest.raises(AgentError) as caught:
+            bridge.complete_approval(approval_id, True)
+        assert caught.value.code == "stale_approval"
+        assert not (first_root / "results" / "run_001.json").exists()
+        assert updated == []
+        status = _request(bridge, "approval_status", {"approval_id": approval_id})
+        assert status["ok"] is True
+        assert status["result"]["status"] == "rejected"
+        assert status["result"]["error"]["code"] == "stale_approval"
+    finally:
+        bridge.close()
+
+
+def test_notification_failure_preserves_committed_approval(app, tmp_path, monkeypatch):
+    root, matrix = _patch_project(tmp_path)
+
+    def fail_results(self):
+        raise RuntimeError("results unavailable")
+
+    monkeypatch.setattr(ProjectStore, "load_results", fail_results)
+    with _running_bridge(root, matrix) as bridge:
+        response = _request(bridge, "request_apply_patch", {"patch_id": "agent_001"})
+        completed = bridge.complete_approval(response["result"]["approval_id"], True)
+        assert completed["status"] == "applied"
+        assert completed["result"]["status"] == "applied"
+        assert completed["notification_error"]["code"] == "notification_failed"
+        assert (root / "results" / "run_001.json").exists()
+        notification_entry = next(entry for entry in _audit_entries(root) if entry["tool"] == "patch_notification")
+        assert notification_entry["approval_id"] == response["result"]["approval_id"]
+        assert notification_entry["status"] == "failed"
+
+
+def test_request_apply_audit_failure_preserves_pending_approval(app, tmp_path, monkeypatch):
+    root, matrix = _patch_project(tmp_path)
+
+    def fail_audit(*args, **kwargs):
+        raise OSError("audit unavailable")
+
+    monkeypatch.setattr(AuditLog, "record", fail_audit)
+    with _running_bridge(root, matrix) as bridge:
+        response = _request(bridge, "request_apply_patch", {"patch_id": "agent_001"})
+        assert response["ok"] is True
+        assert response["result"]["status"] == "pending"
+        assert response["audit_error"]["code"] == "audit_failed"
+        status = _request(bridge, "approval_status", {"approval_id": response["result"]["approval_id"]})
+        assert status["ok"] is True
+        assert status["result"]["patch_id"] == "agent_001"
+        assert status["result"]["status"] == "pending"
+
+
+def test_request_rollback_audit_failure_preserves_pending_approval(app, tmp_path, monkeypatch):
+    root, matrix = _patch_project(tmp_path)
+    PatchService.apply(root, "agent_001", "approval_001")
+
+    def fail_audit(*args, **kwargs):
+        raise OSError("audit unavailable")
+
+    monkeypatch.setattr(AuditLog, "record", fail_audit)
+    with _running_bridge(root, matrix) as bridge:
+        response = _request(bridge, "request_rollback_patch", {"patch_id": "agent_001"})
+        assert response["ok"] is True
+        assert response["result"]["status"] == "pending"
+        assert response["audit_error"]["code"] == "audit_failed"
+        status = _request(bridge, "approval_status", {"approval_id": response["result"]["approval_id"]})
+        assert status["ok"] is True
+        assert status["result"]["status"] == "pending"
+
+
+def test_post_commit_audit_failure_preserves_committed_approval(app, tmp_path, monkeypatch):
+    root, matrix = _patch_project(tmp_path)
+    original_record = AuditLog.record
+
+    def fail_approval_audit(self, tool, actor, status, details=None, approval_id=None):
+        if tool == "patch_approval":
+            raise OSError("approval audit unavailable")
+        return original_record(self, tool, actor, status, details, approval_id)
+
+    monkeypatch.setattr(AuditLog, "record", fail_approval_audit)
+    with _running_bridge(root, matrix) as bridge:
+        updated = []
+        bridge.project_updated.connect(lambda matrix, results: updated.append((matrix, results)))
+        response = _request(bridge, "request_apply_patch", {"patch_id": "agent_001"})
+        completed = bridge.complete_approval(response["result"]["approval_id"], True)
+        assert completed["status"] == "applied"
+        assert completed["result"]["status"] == "applied"
+        assert completed["audit_error"]["code"] == "audit_failed"
+        assert updated and "run_001" in updated[0][1]
+
+
+def test_audit_failure_preserves_primary_error(app, tmp_path, monkeypatch):
+    root, matrix = _project(tmp_path)
+
+    def fail_audit(*args, **kwargs):
+        raise OSError("audit unavailable")
+
+    monkeypatch.setattr(AuditLog, "record", fail_audit)
+    with _running_bridge(root, matrix) as bridge:
+        response = _request(bridge, "missing_method")
+        assert response["ok"] is False
+        assert response["error"]["code"] == "unknown_method"
+        assert response["audit_error"]["code"] == "audit_failed"
 
 
 def test_gui_export_agent_run_apply_flow(app, tmp_path):

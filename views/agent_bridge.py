@@ -78,7 +78,37 @@ class AgentBridgeServer(QObject):
             previous_root = self._project_root
             self._project_root = root
             if previous_root is not None and previous_root != root:
+                self._invalidate_pending_approvals(previous_root)
                 self._remove_connection_file(previous_root)
+
+    def _invalidate_pending_approvals(self, previous_root: Path) -> None:
+        for approval_id, approval in self._approvals.items():
+            if approval["status"] != "pending":
+                continue
+            error = self._stale_approval_error(approval)
+            approval["status"] = "rejected"
+            approval["error"] = error.to_dict()
+            audit_error = self._write_audit(
+                previous_root,
+                "patch_approval",
+                "gui",
+                "rejected",
+                {"patch_id": approval["patch_id"], "reason": "project_rebound"},
+                approval_id,
+            )
+            if audit_error is not None:
+                approval["audit_error"] = audit_error
+
+    def _stale_approval_error(self, approval: dict[str, Any]) -> AgentError:
+        return AgentError(
+            "stale_approval",
+            "Approval belongs to a previous project binding",
+            {
+                "reason": "project_rebound",
+                "approval_project_root": approval["project_root"],
+                "current_project_root": str(self._project_root) if self._project_root is not None else None,
+            },
+        )
 
     def _connection_info(self) -> dict[str, Any]:
         return {"host": "127.0.0.1", "port": self.port, "token": self.token}
@@ -160,10 +190,16 @@ class AgentBridgeServer(QObject):
                 result = self._dispatch(method, params)
             except Exception as exc:
                 error = self._error_dict(exc)
-                self._audit(audit_method, "failed", {"code": error["code"]})
-                return {"ok": False, "error": error}
-            self._audit(audit_method, "succeeded", {"params": self._audit_params(method, params)})
-            return {"ok": True, "result": result}
+                audit_error = self._audit(audit_method, "failed", {"code": error["code"]})
+                response = {"ok": False, "error": error}
+                if audit_error is not None:
+                    response["audit_error"] = audit_error
+                return response
+            audit_error = self._audit(audit_method, "succeeded", {"params": self._audit_params(method, params)})
+            response = {"ok": True, "result": result}
+            if audit_error is not None:
+                response["audit_error"] = audit_error
+            return response
 
     def _validate_method_params(self, method: str, params: dict[str, Any]) -> None:
         if method not in _ALLOWED_METHODS:
@@ -186,9 +222,33 @@ class AgentBridgeServer(QObject):
             return self._request_rollback(params["patch_id"])
         return self._approval_status(params["approval_id"])
 
-    def _audit(self, method: str, status: str, details: dict[str, Any]) -> None:
-        if self._project_root is not None:
-            AuditLog(self._project_root).record(method, "agent", status, details)
+    def _audit(self, method: str, status: str, details: dict[str, Any]) -> dict[str, Any] | None:
+        if self._project_root is None:
+            return None
+        return self._write_audit(self._project_root, method, "agent", status, details)
+
+    def _write_audit(
+        self,
+        project_root: Path,
+        method: str,
+        actor: str,
+        status: str,
+        details: dict[str, Any],
+        approval_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        try:
+            AuditLog(project_root).record(method, actor, status, details, approval_id)
+        except Exception as exc:
+            return self._audit_error(exc)
+        return None
+
+    @staticmethod
+    def _audit_error(exc: Exception) -> dict[str, Any]:
+        return AgentError(
+            "audit_failed",
+            "GUI Bridge audit could not be written",
+            {"error_type": type(exc).__name__},
+        ).to_dict()
 
     def _audit_params(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         if method == "project_inspect":
@@ -283,18 +343,27 @@ class AgentBridgeServer(QObject):
             approval = self._approvals.get(approval_id)
             if approval is None:
                 raise AgentError("approval_not_found", "Unknown approval")
+            project_root = Path(approval["project_root"])
+            if self._project_root != project_root:
+                error = self._stale_approval_error(approval)
+                if approval["status"] == "pending":
+                    approval["status"] = "rejected"
+                    approval["error"] = error.to_dict()
+                raise error
             if approval["status"] != "pending":
                 return copy.deepcopy(approval)
-            project_root = Path(approval["project_root"])
             if not approved:
                 approval["status"] = "rejected"
-                AuditLog(project_root).record(
+                audit_error = self._write_audit(
+                    project_root,
                     "patch_approval",
                     "gui",
                     "rejected",
                     {"patch_id": approval["patch_id"]},
                     approval_id,
                 )
+                if audit_error is not None:
+                    approval["audit_error"] = audit_error
                 return copy.deepcopy(approval)
             try:
                 if approval["action"] == "rollback":
@@ -306,18 +375,48 @@ class AgentBridgeServer(QObject):
             except Exception as exc:
                 approval["status"] = "failed"
                 approval["error"] = self._error_dict(exc)
-                AuditLog(project_root).record(
+                audit_error = self._write_audit(
+                    project_root,
                     "patch_approval",
                     "gui",
                     "failed",
                     {"patch_id": approval["patch_id"], "code": approval["error"]["code"]},
                     approval_id,
                 )
+                if audit_error is not None:
+                    approval["audit_error"] = audit_error
                 return copy.deepcopy(approval)
             approval["result"] = result
-            store = ProjectStore(project_root)
-            project = store.load()
-            self.project_updated.emit(project.matrix, store.load_results())
+            audit_error = self._write_audit(
+                project_root,
+                "patch_approval",
+                "gui",
+                "succeeded",
+                {"patch_id": approval["patch_id"]},
+                approval_id,
+            )
+            if audit_error is not None:
+                approval["audit_error"] = audit_error
+            try:
+                store = ProjectStore(project_root)
+                project = store.load()
+                self.project_updated.emit(project.matrix, store.load_results())
+            except Exception as exc:
+                approval["notification_error"] = AgentError(
+                    "notification_failed",
+                    "Project update notification failed",
+                    {"error_type": type(exc).__name__},
+                ).to_dict()
+                notification_audit_error = self._write_audit(
+                    project_root,
+                    "patch_notification",
+                    "gui",
+                    "failed",
+                    {"patch_id": approval["patch_id"], "code": "notification_failed"},
+                    approval_id,
+                )
+                if notification_audit_error is not None:
+                    approval["audit_error"] = notification_audit_error
             return copy.deepcopy(approval)
 
     def close(self) -> None:
