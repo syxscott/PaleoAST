@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -43,8 +44,23 @@ class ProjectStore:
     ) -> Project:
         if self.root.exists() and any(self.root.iterdir()):
             raise AgentError("project_exists", f"Project directory is not empty: {self.root}")
-        for directory in ("data", "workflows", "results", "figures", "manifests", "snapshots", "patches", ".paleoast"):
-            (self.root / directory).mkdir(parents=True, exist_ok=True)
+
+        matrix_payload = encode_matrix(matrix)
+        dumps_canonical(matrix_payload)
+        prepared_results: list[tuple[str, Any]] = []
+        result_names: set[str] = set()
+        for key, value in (initial_results or {}).items():
+            safe_key = re.sub(r"[^A-Za-z0-9_.-]", "_", str(key))[:80] or "result"
+            filename = f"gui_{safe_key}.json"
+            if filename in result_names:
+                raise AgentError(
+                    "result_name_collision", f"Initial result names collide after sanitization: {filename}"
+                )
+            result_names.add(filename)
+            payload = to_jsonable(value)
+            dumps_canonical(payload)
+            prepared_results.append((filename, payload))
+
         now = utc_now()
         manifest = {
             "format": PROJECT_FORMAT,
@@ -56,14 +72,32 @@ class ProjectStore:
             "current_state": {"matrix": "data/matrix.json", "workflow": "workflows/recipe.json"},
             "history": [],
         }
+        dumps_canonical(manifest)
+        recipe_payload = {"format": "paleoast_recipe_v1", "steps": []}
+        dumps_canonical(recipe_payload)
         project = Project(self.root, manifest, matrix)
-        self.write_json(self.root / "data" / "matrix.json", encode_matrix(matrix))
-        self.write_json(self.root / "workflows" / "recipe.json", {"format": "paleoast_recipe_v1", "steps": []})
-        for key, value in (initial_results or {}).items():
-            safe_key = re.sub(r"[^A-Za-z0-9_.-]", "_", str(key))[:80] or "result"
-            self.write_json(self.root / "results" / f"gui_{safe_key}.json", to_jsonable(value))
-        self.save(project)
+        directories = ("data", "workflows", "results", "figures", "manifests", "snapshots", "patches", ".paleoast")
+        root_existed = self.root.exists()
+        try:
+            for directory in directories:
+                (self.root / directory).mkdir(parents=True, exist_ok=True)
+            self.write_json(self.root / "data" / "matrix.json", matrix_payload)
+            self.write_json(self.root / "workflows" / "recipe.json", recipe_payload)
+            for filename, payload in prepared_results:
+                self.write_json(self.root / "results" / filename, payload)
+            self.save(project)
+        except Exception:
+            self._cleanup_failed_create(root_existed, directories)
+            raise
         return project
+
+    def _cleanup_failed_create(self, root_existed: bool, directories: tuple[str, ...]) -> None:
+        if not root_existed:
+            shutil.rmtree(self.root, ignore_errors=True)
+            return
+        for directory in directories:
+            shutil.rmtree(self.root / directory, ignore_errors=True)
+        (self.root / "project.json").unlink(missing_ok=True)
 
     def load(self, root: Path | None = None) -> Project:
         base = Path(root).resolve() if root is not None else self.root
@@ -83,6 +117,11 @@ class ProjectStore:
         return Project(base, manifest, matrix)
 
     def save(self, project: Project) -> None:
+        matrix_path = checked_project_path(
+            project.root, project.manifest["current_state"].get("matrix", "data/matrix.json")
+        )
+        matrix_payload = encode_matrix(project.matrix)
+        dumps_canonical(matrix_payload)
         project.manifest["updated_at"] = utc_now()
         project.manifest["current_state"]["results"] = sorted(
             path.relative_to(project.root).as_posix() for path in (project.root / "results").glob("*.json")
@@ -94,10 +133,7 @@ class ProjectStore:
             path.relative_to(project.root).as_posix() for path in (project.root / "manifests").glob("*.json")
         )
         self.write_json(project.root / "project.json", project.manifest)
-        matrix_path = checked_project_path(
-            project.root, project.manifest["current_state"].get("matrix", "data/matrix.json")
-        )
-        self.write_json(matrix_path, encode_matrix(project.matrix))
+        self.write_json(matrix_path, matrix_payload)
 
     def load_results(self) -> dict[str, Any]:
         project = self.load()

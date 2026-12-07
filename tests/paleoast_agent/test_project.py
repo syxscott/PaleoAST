@@ -190,3 +190,69 @@ def test_load_rejects_matrix_path_escape(tmp_path):
     with pytest.raises(AgentError) as caught:
         ProjectStore(root).load()
     assert caught.value.code == "path_escape"
+
+
+def test_failed_save_does_not_modify_on_disk_manifest(tmp_path):
+    root = tmp_path / "demo"
+    store = ProjectStore(root)
+    project = store.create(name="demo", matrix=make_matrix())
+    manifest_path = root / "project.json"
+    before = manifest_path.read_bytes()
+    project.manifest["current_state"]["matrix"] = "../outside.json"
+
+    with pytest.raises(AgentError) as caught:
+        store.save(project)
+
+    assert caught.value.code == "path_escape"
+    assert manifest_path.read_bytes() == before
+    assert store.load().matrix.data.tolist() == [[1.0, 2.0], [3.0, 4.0]]
+
+
+def test_failed_create_validation_leaves_project_retryable(tmp_path):
+    root = tmp_path / "demo"
+    store = ProjectStore(root)
+    invalid_matrix = make_matrix()
+    invalid_matrix.raw_data[0, 0] = float("inf")
+
+    with pytest.raises(AgentError) as caught:
+        store.create(name="demo", matrix=invalid_matrix)
+
+    assert caught.value.code == "non_finite_value"
+    assert not root.exists()
+    project = store.create(name="demo", matrix=make_matrix())
+    assert project.manifest["format"] == "paleoast_project_v1"
+
+
+def test_failed_create_write_cleans_up_and_allows_retry(tmp_path, monkeypatch):
+    root = tmp_path / "demo"
+    store = ProjectStore(root)
+    original_write_json = ProjectStore.write_json
+
+    def fail_recipe_write(path, payload):
+        if path.name == "recipe.json":
+            raise OSError("simulated write failure")
+        return original_write_json(path, payload)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ProjectStore, "write_json", staticmethod(fail_recipe_write))
+        with pytest.raises(OSError, match="simulated write failure"):
+            store.create(name="demo", matrix=make_matrix())
+
+    project = store.create(name="demo", matrix=make_matrix())
+    assert project.manifest["format"] == "paleoast_project_v1"
+    assert store.load().matrix.data.tolist() == [[1.0, 2.0], [3.0, 4.0]]
+
+
+def test_initial_result_filename_collisions_are_rejected(tmp_path):
+    root = tmp_path / "demo"
+    store = ProjectStore(root)
+
+    with pytest.raises(AgentError) as caught:
+        store.create(
+            name="demo",
+            matrix=make_matrix(),
+            initial_results={"a/b": {"value": 1}, "a?b": {"value": 2}},
+        )
+
+    assert caught.value.code == "result_name_collision"
+    assert not root.exists()
