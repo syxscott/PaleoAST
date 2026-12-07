@@ -13,7 +13,7 @@ from .bridge_client import BridgeClient
 from .catalog import CatalogService
 from .errors import AgentError
 from .jobs import JobManager
-from .jsoncodec import loads_strict
+from .jsoncodec import dumps_canonical, loads_strict
 from .patches import PatchService
 from .paths import checked_project_path, safe_relative_path
 from .project import ProjectStore
@@ -86,11 +86,24 @@ def build_server(project_root: Path) -> FastMCP:
         def decorate(func):
             @functools.wraps(func)
             def wrapper(*args: Any, **kwargs: Any) -> Any:
-                return audited_call(root, name, "agent", func, *args, **kwargs)
+                try:
+                    return audited_call(root, name, "agent", func, *args, **kwargs)
+                except AgentError as exc:
+                    return {"error": exc.to_dict()}
 
             return wrapper
 
         return decorate
+
+    def resource_errors(func):
+        @functools.wraps(func)
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
+            try:
+                return func(*args, **kwargs)
+            except AgentError as exc:
+                raise ValueError(dumps_canonical(exc.to_dict())) from exc
+
+        return wrapper
 
     @server.tool()
     @audited("project_inspect")
@@ -205,10 +218,12 @@ def build_server(project_root: Path) -> FastMCP:
         return BridgeClient(root).request("approval_status", {"approval_id": approval_id})
 
     @server.resource("paleoast://project/summary")
+    @resource_errors
     def project_summary() -> str:
         return json.dumps(ProjectStore(root).summary(), ensure_ascii=False, sort_keys=True)
 
     @server.resource("paleoast://project/schema")
+    @resource_errors
     def project_schema() -> str:
         project = ProjectStore(root).load()
         return json.dumps(
@@ -226,17 +241,20 @@ def build_server(project_root: Path) -> FastMCP:
         )
 
     @server.resource("paleoast://project/data")
+    @resource_errors
     def project_data() -> str:
         project = ProjectStore(root).load()
         matrix_relative = project.manifest["current_state"].get("matrix", "data/matrix.json")
         return checked_project_path(root, matrix_relative).read_text(encoding="utf-8")
 
     @server.resource("paleoast://project/runs")
+    @resource_errors
     def project_runs() -> str:
         records = [loads_strict(path.read_text(encoding="utf-8")) for path in sorted((root / "results").glob("*.json"))]
         return json.dumps(records, ensure_ascii=False, sort_keys=True)
 
     @server.resource("paleoast://snapshot/{snapshot_id}/results")
+    @resource_errors
     def snapshot_results(snapshot_id: str) -> str:
         snapshot_root = _snapshot_root(root, snapshot_id)
         records = []
@@ -246,12 +264,14 @@ def build_server(project_root: Path) -> FastMCP:
         return json.dumps(records, ensure_ascii=False, sort_keys=True)
 
     @server.resource("paleoast://snapshot/{snapshot_id}/result/{run_id}")
+    @resource_errors
     def snapshot_result(snapshot_id: str, run_id: str) -> str:
         snapshot_root = _snapshot_root(root, snapshot_id)
         record = _read_result(snapshot_root, run_id)
         return json.dumps(record, ensure_ascii=False, sort_keys=True)
 
     @server.resource("paleoast://snapshot/{snapshot_id}/artifact/{artifact_path}")
+    @resource_errors
     def snapshot_artifact(snapshot_id: str, artifact_path: str) -> bytes:
         snapshot_root = _snapshot_root(root, snapshot_id)
         relative = safe_relative_path(unquote(artifact_path))

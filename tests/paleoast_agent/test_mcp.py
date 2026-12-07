@@ -9,6 +9,8 @@ import sys
 import textwrap
 import time
 import tomllib
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -17,7 +19,6 @@ import pytest
 
 import paleoast_agent.mcp as mcp_adapter
 from models.data_matrix import DataMatrix
-from paleoast_agent.errors import AgentError
 from paleoast_agent.jsoncodec import dumps_canonical
 from paleoast_agent.matrix_codec import encode_matrix
 from paleoast_agent.project import ProjectStore
@@ -136,6 +137,32 @@ def root_error(exc: BaseException) -> BaseException:
     while current.__context__ is not None:
         current = current.__context__
     return current
+
+
+def error_envelope(message: str) -> dict[str, Any]:
+    start = message.find("{")
+    assert start >= 0, message
+    payload = json.JSONDecoder().raw_decode(message[start:])[0]
+    assert isinstance(payload, dict)
+    return payload
+
+
+@asynccontextmanager
+async def wire_session(project_root: Path) -> AsyncIterator[Any]:
+    from mcp.client.session import ClientSession
+    from mcp.client.stdio import StdioServerParameters, stdio_client
+
+    parameters = StdioServerParameters(
+        command=sys.executable,
+        args=["-m", "paleoast_agent.mcp", "--project", str(project_root)],
+        cwd=PROJECT_ROOT,
+    )
+    async with (
+        stdio_client(parameters) as (read_stream, write_stream),
+        ClientSession(read_stream, write_stream) as session,
+    ):
+        await session.initialize()
+        yield session
 
 
 def wait_for_job(server: Any, job_id: str, timeout: float = 20.0) -> dict[str, Any]:
@@ -270,15 +297,37 @@ def test_artifact_tool_and_resource_handle_encoded_nested_paths(server: Any, pro
 def test_artifact_paths_cannot_escape_snapshot(server: Any, project_root: Path) -> None:
     make_working_snapshot(project_root)
 
-    with pytest.raises(Exception) as tool_error:
-        call_tool(server, "artifact_read", {"working_snapshot_id": "agent_001", "path": "../outside.txt"})
-    assert isinstance(root_error(tool_error.value), AgentError)
-    assert root_error(tool_error.value).code == "path_escape"
+    tool_payload = call_tool(server, "artifact_read", {"working_snapshot_id": "agent_001", "path": "../outside.txt"})
+    assert tool_payload["error"]["code"] == "path_escape"
 
     with pytest.raises(Exception) as resource_error:
         read_resource(server, "paleoast://snapshot/agent_001/artifact/..%2Foutside.txt")
-    assert isinstance(root_error(resource_error.value), AgentError)
-    assert root_error(resource_error.value).code == "path_escape"
+    assert error_envelope(str(resource_error.value))["code"] == "path_escape"
+
+
+def test_tool_agent_errors_are_structured_and_audited(server: Any, project_root: Path) -> None:
+    payload = call_tool(server, "artifact_read", {"working_snapshot_id": "missing", "path": "results/run.json"})
+
+    assert set(payload) == {"error"}
+    assert set(payload["error"]) == {"code", "message", "details", "retryable", "traceback"}
+    assert payload["error"]["code"] == "snapshot_not_found"
+    audit = json.loads((project_root / "audit.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+    assert audit["tool"] == "artifact_read"
+    assert audit["actor"] == "agent"
+    assert audit["status"] == "failed"
+
+
+def test_tool_unexpected_errors_are_not_swallowed(server: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail_summary(project_store: ProjectStore) -> dict[str, Any]:
+        raise RuntimeError("unexpected failure")
+
+    monkeypatch.setattr(ProjectStore, "summary", fail_summary)
+
+    with pytest.raises(Exception) as caught:
+        call_tool(server, "project_inspect")
+
+    assert isinstance(root_error(caught.value), RuntimeError)
+    assert str(root_error(caught.value)) == "unexpected failure"
 
 
 def test_project_resources_expose_summary_schema_data_and_runs(server: Any, project_root: Path) -> None:
@@ -333,28 +382,57 @@ def test_snapshot_resources_return_summaries_and_full_result_on_demand(server: A
         "paleoast://snapshot/missing/artifact/results%2Frun_001.json",
     ],
 )
-def test_unknown_snapshot_resources_keep_typed_error(server: Any, uri: str) -> None:
+def test_unknown_snapshot_resources_expose_typed_error_json(server: Any, uri: str) -> None:
     with pytest.raises(Exception) as caught:
         read_resource(server, uri)
 
-    error = root_error(caught.value)
-    assert isinstance(error, AgentError)
-    assert error.code == "snapshot_not_found"
+    payload = error_envelope(str(caught.value))
+    assert set(payload) == {"code", "message", "details", "retryable", "traceback"}
+    assert payload["code"] == "snapshot_not_found"
 
 
 def test_result_read_rejects_record_whose_run_id_does_not_match(server: Any, project_root: Path) -> None:
     work = make_working_snapshot(project_root)
     write_run(work, "other_run")
 
-    with pytest.raises(Exception) as tool_error:
-        call_tool(server, "result_read", {"working_snapshot_id": "agent_001", "run_id": "run_001"})
-    assert isinstance(root_error(tool_error.value), AgentError)
-    assert root_error(tool_error.value).code == "result_mismatch"
+    tool_payload = call_tool(server, "result_read", {"working_snapshot_id": "agent_001", "run_id": "run_001"})
+    assert tool_payload["error"]["code"] == "result_mismatch"
 
     with pytest.raises(Exception) as resource_error:
         read_resource(server, "paleoast://snapshot/agent_001/result/run_001")
-    assert isinstance(root_error(resource_error.value), AgentError)
-    assert root_error(resource_error.value).code == "result_mismatch"
+    assert error_envelope(str(resource_error.value))["code"] == "result_mismatch"
+
+
+def test_wire_tool_agent_error_is_structured(project_root: Path, sdk_available: None) -> None:
+    async def scenario() -> None:
+        async with wire_session(project_root) as session:
+            result = await session.call_tool(
+                "artifact_read",
+                {"working_snapshot_id": "missing", "path": "results/run.json"},
+            )
+
+            assert result.structuredContent is not None
+            assert result.structuredContent["error"]["code"] == "snapshot_not_found"
+            assert set(result.structuredContent["error"]) == {"code", "message", "details", "retryable", "traceback"}
+            text_payloads = [json.loads(item.text) for item in result.content if hasattr(item, "text")]
+            assert result.structuredContent in text_payloads
+
+    asyncio.run(scenario())
+
+
+def test_wire_resource_agent_error_message_contains_json(project_root: Path, sdk_available: None) -> None:
+    from mcp.shared.exceptions import McpError
+
+    async def scenario() -> None:
+        async with wire_session(project_root) as session:
+            with pytest.raises(McpError) as caught:
+                await session.read_resource("paleoast://snapshot/missing/results")
+
+            payload = error_envelope(str(caught.value))
+            assert payload["code"] == "snapshot_not_found"
+            assert set(payload) == {"code", "message", "details", "retryable", "traceback"}
+
+    asyncio.run(scenario())
 
 
 def test_patch_create_and_preview_return_summary_without_result_data(server: Any, project_root: Path) -> None:
