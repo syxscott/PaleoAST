@@ -9,7 +9,7 @@ def test_agent_entry_points_and_extra_are_declared():
 
     assert scripts["paleoast-agent"] == "paleoast_agent.cli:main"
     assert scripts["paleoast-agent-mcp"] == "paleoast_agent.mcp:main"
-    assert any(item.startswith("mcp>=1.26") for item in extras["agent"])
+    assert extras["agent"] == ["mcp>=1.26,<2"]
     assert "paleoast_agent*" in payload["tool"]["setuptools"]["packages"]["find"]["include"]
 
 

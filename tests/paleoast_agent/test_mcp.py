@@ -4,6 +4,7 @@ import asyncio
 import builtins
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import textwrap
@@ -19,6 +20,7 @@ import pytest
 
 import paleoast_agent.mcp as mcp_adapter
 from models.data_matrix import DataMatrix
+from paleoast_agent.analysis import AnalysisService
 from paleoast_agent.jsoncodec import dumps_canonical
 from paleoast_agent.matrix_codec import encode_matrix
 from paleoast_agent.project import ProjectStore
@@ -156,6 +158,7 @@ async def wire_session(project_root: Path) -> AsyncIterator[Any]:
         command=sys.executable,
         args=["-m", "paleoast_agent.mcp", "--project", str(project_root)],
         cwd=PROJECT_ROOT,
+        env={"PYTHONPATH": os.environ.get("PYTHONPATH", "")},
     )
     async with (
         stdio_client(parameters) as (read_stream, write_stream),
@@ -213,6 +216,19 @@ def test_project_tools_return_only_summaries_and_audit_without_raw_data(server: 
     assert audit["detail_keys"] == ["args_sha256"]
 
 
+def test_data_summary_counts_only_nonempty_specimen_metadata(server: Any, project_root: Path) -> None:
+    matrix = DataMatrix(
+        [[1.0, 2.0], [3.0, 5.0], [4.0, 9.0]],
+        col_labels=["x", "y"],
+        specimen_metadata=[{"taxon": "A"}, {}, {"taxon": "C"}],
+    )
+    ProjectStore.write_json(project_root / "data" / "matrix.json", encode_matrix(matrix))
+
+    summary = call_tool(server, "data_summary")
+
+    assert summary["specimen_metadata_count"] == 2
+
+
 def test_snapshot_tools_create_base_and_working_copy(server: Any, project_root: Path) -> None:
     created = call_tool(server, "snapshot_create", {"snapshot_id": "base_001"})
     worked = call_tool(server, "snapshot_work", {"base_snapshot_id": "base_001", "working_snapshot_id": "agent_001"})
@@ -259,6 +275,33 @@ def test_analysis_and_workflow_return_job_ids_and_compact_terminal_status(server
     workflow_projection = call_tool(server, "job_status", {"job_id": workflow_submission["job_id"]})
     assert_compact_status(workflow_projection)
     assert len(workflow_projection["records"]) == 1
+
+
+def test_result_read_accepts_real_generated_run_id(
+    server: Any, project_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    work = make_working_snapshot(project_root)
+    monkeypatch.setattr("paleoast_agent.analysis.utc_now", lambda: "2026-12-07T01:02:03.123456+00:00")
+    record = AnalysisService().run(work, "pca", {"n_components": 1}, seed=7)
+    assert "." in record.run_id
+
+    result = call_tool(server, "result_read", {"working_snapshot_id": "agent_001", "run_id": record.run_id})
+
+    assert result["run_id"] == record.run_id
+    assert result["status"] == "succeeded"
+    assert "data" not in result
+
+
+@pytest.mark.parametrize(
+    "run_id",
+    ["../escape", "a/b", "a\\b", "C:escape", "/absolute", "bad\x00id", "..", "a" * 129],
+)
+def test_result_read_rejects_unsafe_run_ids(server: Any, project_root: Path, run_id: str) -> None:
+    make_working_snapshot(project_root)
+
+    payload = call_tool(server, "result_read", {"working_snapshot_id": "agent_001", "run_id": run_id})
+
+    assert payload["error"]["code"] == "invalid_identifier"
 
 
 def test_job_cancel_cancels_running_work_and_uses_compact_projection(server: Any) -> None:
@@ -393,7 +436,9 @@ def test_unknown_snapshot_resources_expose_typed_error_json(server: Any, uri: st
 
 def test_result_read_rejects_record_whose_run_id_does_not_match(server: Any, project_root: Path) -> None:
     work = make_working_snapshot(project_root)
-    write_run(work, "other_run")
+    record = write_run(work, "run_001")
+    record["run_id"] = "other_run"
+    (work / "results" / "run_001.json").write_text(dumps_canonical(record), encoding="utf-8")
 
     tool_payload = call_tool(server, "result_read", {"working_snapshot_id": "agent_001", "run_id": "run_001"})
     assert tool_payload["error"]["code"] == "result_mismatch"

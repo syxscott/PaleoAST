@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import functools
 import json
+import re
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -23,10 +24,11 @@ if TYPE_CHECKING:
     from mcp.server.fastmcp import FastMCP
 
 _RESULT_SUMMARY_FIELDS = ("run_id", "analysis", "status", "summary", "warnings", "error")
+_RUN_ID = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
 
 
 def _checked_run_id(value: str) -> str:
-    if not isinstance(value, str) or not value.replace("_", "").replace("-", "").isalnum():
+    if not isinstance(value, str) or not _RUN_ID.fullmatch(value) or value in {".", ".."}:
         raise AgentError("invalid_identifier", "Invalid run identifier")
     return value
 
@@ -117,7 +119,7 @@ def build_server(project_root: Path) -> FastMCP:
         return {
             **ProjectStore(root).summary(),
             "metadata_keys": sorted(project.matrix.metadata),
-            "specimen_metadata_count": len(project.matrix.specimen_metadata),
+            "specimen_metadata_count": sum(bool(metadata) for metadata in project.matrix.specimen_metadata),
             "column_metadata_count": project.matrix.n_variables,
         }
 
