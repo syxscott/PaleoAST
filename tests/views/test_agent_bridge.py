@@ -508,6 +508,104 @@ def test_audit_failure_preserves_primary_error(app, tmp_path, monkeypatch):
         assert response["audit_error"]["code"] == "audit_failed"
 
 
+def test_approval_is_rejected_when_gui_data_changes_after_export(app, tmp_path):
+    root = tmp_path / "demo"
+    matrix = DataMatrix([[1.0], [2.0]], col_labels=["x"])
+    state = {"matrix": matrix, "results": {}}
+    bridge = AgentBridgeServer(lambda: (state["matrix"], state["results"]))
+    bridge.start()
+    try:
+        bridge.export_project(root)
+        work = SnapshotService(ProjectStore(root)).create_working_copy("before_agent_001", "agent_001")
+        (work / "results" / "run_001.json").write_text('{"status":"succeeded"}', encoding="utf-8")
+        PatchService.create(root, "before_agent_001", "agent_001", "agent_001")
+        response = _request(bridge, "request_apply_patch", {"patch_id": "agent_001"})
+        approval_id = response["result"]["approval_id"]
+
+        state["matrix"].raw_data[0, 0] = 99.0
+        status = _request(bridge, "approval_status", {"approval_id": approval_id})
+        assert status["result"]["status"] == "rejected"
+        assert status["result"]["error"]["code"] == "stale_approval"
+        with pytest.raises(AgentError) as caught:
+            bridge.complete_approval(approval_id, True)
+        assert caught.value.code == "stale_approval"
+        assert not (root / "results" / "run_001.json").exists()
+    finally:
+        bridge.close()
+
+
+def test_failed_export_preserves_previous_binding_and_pending_approval(app, tmp_path, monkeypatch):
+    root, matrix = _patch_project(tmp_path)
+    second_root = tmp_path / "second"
+    bridge = AgentBridgeServer(lambda: (matrix, {}))
+    bridge.start()
+    try:
+        bridge.bind_project(root)
+        response = _request(bridge, "request_apply_patch", {"patch_id": "agent_001"})
+        approval_id = response["result"]["approval_id"]
+
+        def fail_snapshot(*args, **kwargs):
+            raise OSError("snapshot disk full")
+
+        monkeypatch.setattr(SnapshotService, "create", fail_snapshot)
+        with pytest.raises(OSError, match="snapshot disk full"):
+            bridge.export_project(second_root)
+
+        assert bridge._project_root == root
+        assert (root / "agent-bridge.json").exists()
+        assert not second_root.exists()
+        assert bridge._approval_status(approval_id)["status"] == "pending"
+    finally:
+        bridge.close()
+
+
+def test_failed_export_binding_cleans_up_new_project(app, tmp_path, monkeypatch):
+    root, matrix = _project(tmp_path)
+    second_root = tmp_path / "second"
+    bridge = AgentBridgeServer(lambda: (matrix, {}))
+    bridge.start()
+    try:
+        bridge.bind_project(root)
+
+        def fail_bind(project_root, **kwargs):
+            raise OSError("binding failed")
+
+        monkeypatch.setattr(bridge, "bind_project", fail_bind)
+        with pytest.raises(OSError, match="binding failed"):
+            bridge.export_project(second_root)
+
+        assert bridge._project_root == root
+        assert (root / "agent-bridge.json").exists()
+        assert not second_root.exists()
+    finally:
+        bridge.close()
+
+
+def test_gui_restores_original_cache_keys_after_apply(app, tmp_path):
+    root = tmp_path / "demo"
+    matrix = DataMatrix([[1.0], [2.0]], col_labels=["x"])
+    initial_results = {"pca_result": {"score": 1}, "bad/key": {"score": 2}}
+    bridge = AgentBridgeServer(lambda: (matrix, initial_results))
+    bridge.start()
+    try:
+        bridge.export_project(root)
+        work = SnapshotService(ProjectStore(root)).create_working_copy("before_agent_001", "agent_001")
+        (work / "results" / "run_001.json").write_text('{"status":"succeeded"}', encoding="utf-8")
+        PatchService.create(root, "before_agent_001", "agent_001", "agent_001")
+        response = _request(bridge, "request_apply_patch", {"patch_id": "agent_001"})
+        updated = []
+        bridge.project_updated.connect(lambda updated_matrix, results: updated.append(results))
+
+        completed = bridge.complete_approval(response["result"]["approval_id"], True)
+
+        assert completed["status"] == "applied"
+        assert updated[0]["pca_result"] == {"score": 1}
+        assert updated[0]["bad/key"] == {"score": 2}
+        assert updated[0]["run_001"] == {"status": "succeeded"}
+    finally:
+        bridge.close()
+
+
 def test_gui_export_agent_run_apply_flow(app, tmp_path):
     root = tmp_path / "demo"
     matrix = DataMatrix([[1.0, 2.0], [3.0, 5.0], [4.0, 9.0]], col_labels=["x", "y"])

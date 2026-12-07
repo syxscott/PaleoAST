@@ -3,6 +3,8 @@ from __future__ import annotations
 import inspect
 import platform
 import random
+import shutil
+import tempfile
 import time
 import traceback
 import types
@@ -15,14 +17,16 @@ from typing import Annotated, Any, Literal, Union, get_args, get_origin
 
 import numpy as np
 
+from models.data_matrix import DataMatrix
 from plugins.base import AnalysisResult
 
 from .artifacts import ArtifactService
 from .catalog import CatalogService
 from .errors import AgentError
-from .hashing import hash_file, sha256_bytes
+from .hashing import sha256_bytes
 from .jsoncodec import dumps_canonical, to_jsonable
 from .matrix_codec import encode_matrix
+from .paths import checked_output_path, publish_files
 from .project import ProjectStore, utc_now
 from .runs import RunRecord
 
@@ -212,10 +216,19 @@ class AnalysisService:
             finished_at=utc_now(),
             duration_s=time.monotonic() - started_clock,
         )
-        self._write(working_root, record)
         if not success:
+            self._write(working_root, record)
             raise AgentError("analysis_failed", str(outcome.error), {"run_id": run_id})
-        ArtifactService().save(working_root, record, payload, project.matrix)
+        try:
+            self._write_success(working_root, record, payload, project.matrix)
+        except AgentError as exc:
+            self._mark_failed(record, exc.code, str(exc))
+            self._write(working_root, record)
+            raise
+        except Exception as exc:
+            self._mark_failed(record, "artifact_failed", str(exc))
+            self._write(working_root, record)
+            raise AgentError("artifact_failed", str(exc), {"run_id": run_id}) from exc
         return record
 
     def run_workflow(
@@ -242,8 +255,8 @@ class AnalysisService:
             raise AgentError("invalid_workflow", str(exc)) from exc
         store = ProjectStore(working_root)
         store.load()
-        store.write_json(
-            store.root / "workflows" / "recipe.json",
+        store.write_json_at(
+            "workflows/recipe.json",
             {"format": "paleoast_recipe_v1", "steps": recipe_steps},
         )
         records: list[RunRecord] = []
@@ -254,19 +267,21 @@ class AnalysisService:
                 on_record(record)
         return records
 
-    def _write(self, working_root: Path, record: RunRecord, failure_log: str | None = None) -> None:
-        store = ProjectStore(working_root)
-        result_path = store.root / "results" / f"{record.run_id}.json"
-        store.write_json(result_path, record.to_dict())
-        artifact_paths = [("result", result_path)]
-        if record.status == "failed":
-            log_path = store.root / "results" / f"{record.run_id}.log"
-            log_path.write_text(
-                failure_log or f"{record.error['code']}: {record.error['message']}\n",
-                encoding="utf-8",
-            )
-            artifact_paths.append(("failure_log", log_path))
-        manifest = {
+    @staticmethod
+    def _mark_failed(record: RunRecord, code: str, message: str) -> None:
+        record.status = "failed"
+        record.finished_at = utc_now()
+        record.error = {
+            "code": code,
+            "message": message,
+            "details": {},
+            "retryable": False,
+            "traceback": None,
+        }
+
+    @staticmethod
+    def _manifest_payload(record: RunRecord, artifacts: list[dict[str, Any]]) -> dict[str, Any]:
+        return {
             "format": "paleoast_run_manifest_v1",
             "run_id": record.run_id,
             "analysis": record.analysis,
@@ -281,19 +296,89 @@ class AnalysisService:
             "status": record.status,
             "warnings": record.warnings,
             "error": record.error,
-            "artifacts": [
-                {
-                    "path": path.relative_to(store.root).as_posix(),
-                    "kind": kind,
-                    "sha256": hash_file(path),
-                }
-                for kind, path in artifact_paths
-            ],
+            "artifacts": artifacts,
         }
-        store.write_json(store.root / "manifests" / f"{record.run_id}.json", manifest)
+
+    @staticmethod
+    def _project_entries(
+        store: ProjectStore, record: RunRecord, additional_paths: list[str]
+    ) -> list[tuple[str, bytes]]:
         project = store.load()
         project.manifest["history"].append(
             {"run_id": record.run_id, "analysis": record.analysis, "status": record.status}
         )
         project.manifest["revision"] += 1
-        store.save(project)
+        manifest, matrix = store.prepare_save(project, additional_paths)
+        matrix_relative = project.manifest["current_state"].get("matrix", "data/matrix.json")
+        return [
+            ("project.json", dumps_canonical(manifest).encode("utf-8")),
+            (matrix_relative, dumps_canonical(matrix).encode("utf-8")),
+        ]
+
+    def _write(self, working_root: Path, record: RunRecord, failure_log: str | None = None) -> None:
+        store = ProjectStore(working_root)
+        result_relative = Path("results") / f"{record.run_id}.json"
+        result_bytes = dumps_canonical(record.to_dict()).encode("utf-8")
+        artifacts = [{"path": result_relative.as_posix(), "kind": "result", "sha256": sha256_bytes(result_bytes)}]
+        entries: list[tuple[str | Path, bytes]] = [(result_relative, result_bytes)]
+        if record.status == "failed":
+            log_relative = Path("results") / f"{record.run_id}.log"
+            log_bytes = (failure_log or f"{record.error['code']}: {record.error['message']}\n").encode("utf-8")
+            artifacts.append(
+                {"path": log_relative.as_posix(), "kind": "failure_log", "sha256": sha256_bytes(log_bytes)}
+            )
+            entries.append((log_relative, log_bytes))
+        manifest_relative = Path("manifests") / f"{record.run_id}.json"
+        manifest_bytes = dumps_canonical(self._manifest_payload(record, artifacts)).encode("utf-8")
+        entries.append((manifest_relative, manifest_bytes))
+        entries.extend(
+            self._project_entries(
+                store, record, [path.as_posix() if isinstance(path, Path) else str(path) for path, content in entries]
+            )
+        )
+        publish_files(store.root, entries)
+
+    def _write_success(
+        self,
+        working_root: Path,
+        record: RunRecord,
+        payload: Any,
+        matrix: DataMatrix,
+    ) -> None:
+        store = ProjectStore(working_root)
+        staging_parent = checked_output_path(store.root, ".paleoast")
+        staging_parent.mkdir(parents=True, exist_ok=True)
+        staging_root = Path(tempfile.mkdtemp(prefix=f".run-{record.run_id}-", dir=staging_parent))
+        try:
+            artifacts = ArtifactService().save(
+                store.root,
+                record,
+                payload,
+                matrix,
+                staging_root=staging_root,
+            )
+            result_relative = Path("results") / f"{record.run_id}.json"
+            result_bytes = dumps_canonical(record.to_dict()).encode("utf-8")
+            manifest_artifacts = [
+                {"path": result_relative.as_posix(), "kind": "result", "sha256": sha256_bytes(result_bytes)}
+            ]
+            manifest_artifacts.extend(artifacts)
+            manifest_relative = Path("manifests") / f"{record.run_id}.json"
+            manifest_bytes = dumps_canonical(self._manifest_payload(record, manifest_artifacts)).encode("utf-8")
+            entries: list[tuple[str | Path, bytes]] = [
+                (result_relative, result_bytes),
+                (manifest_relative, manifest_bytes),
+            ]
+            for artifact in artifacts:
+                staged_path = checked_output_path(staging_root, artifact["path"])
+                entries.append((artifact["path"], staged_path.read_bytes()))
+            entries.extend(
+                self._project_entries(
+                    store,
+                    record,
+                    [path.as_posix() if isinstance(path, Path) else str(path) for path, content in entries],
+                )
+            )
+            publish_files(store.root, entries)
+        finally:
+            shutil.rmtree(staging_root, ignore_errors=True)

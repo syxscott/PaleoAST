@@ -14,6 +14,8 @@ from typing import Any
 
 from .analysis import AnalysisService
 from .errors import AgentError
+from .locking import SnapshotLock
+from .paths import normalized_path_key
 from .project import ProjectStore
 from .snapshots import checked_identifier
 
@@ -122,10 +124,11 @@ class _Job:
     progress: float | None = None
     message: str | None = None
     pending_result: dict[str, Any] | None = None
+    snapshot_lock: SnapshotLock | None = None
 
 
 class JobManager:
-    """Manage spawn-based jobs with snapshot exclusivity per manager instance."""
+    """Manage spawn-based jobs with cross-process snapshot exclusivity."""
 
     def __init__(self, project_root: Path, max_workers: int = 2) -> None:
         if isinstance(max_workers, bool) or not isinstance(max_workers, int) or max_workers < 1:
@@ -201,22 +204,31 @@ class JobManager:
         working_snapshot_id: str | None = None,
     ) -> str:
         timeout_s = self._validated_timeout(timeout_s)
+        if working_snapshot_id is not None:
+            checked_identifier(working_snapshot_id)
+        snapshot_key = normalized_path_key(working_snapshot_id) if working_snapshot_id is not None else None
         job_id = uuid.uuid4().hex
         job = _Job(job_id=job_id, timeout_s=timeout_s, working_snapshot_id=working_snapshot_id)
         with self._lock:
             if self._closed:
                 raise AgentError("job_manager_closed", "Job manager is closed")
-            if working_snapshot_id is not None and working_snapshot_id in self._active_snapshots:
+            if snapshot_key is not None and snapshot_key in self._active_snapshots:
                 raise AgentError("snapshot_busy", f"Snapshot already has an active job: {working_snapshot_id}")
-            self._jobs[job_id] = job
             if working_snapshot_id is not None:
-                self._active_snapshots.add(working_snapshot_id)
+                job.snapshot_lock = SnapshotLock(self.project_root, working_snapshot_id)
+                job.snapshot_lock.acquire()
+            self._jobs[job_id] = job
+            if snapshot_key is not None:
+                self._active_snapshots.add(snapshot_key)
             try:
                 job.future = self._executor.submit(self._run, job, process_target, process_args)
             except Exception as exc:
                 self._jobs.pop(job_id, None)
-                if working_snapshot_id is not None:
-                    self._active_snapshots.discard(working_snapshot_id)
+                if snapshot_key is not None:
+                    self._active_snapshots.discard(snapshot_key)
+                if job.snapshot_lock is not None:
+                    job.snapshot_lock.release()
+                    job.snapshot_lock = None
                 raise AgentError("job_submit_failed", str(exc)) from exc
         return job_id
 
@@ -366,7 +378,14 @@ class JobManager:
             job.progress = 1.0
             job.finished_at = time.monotonic()
             if job.working_snapshot_id is not None:
-                self._active_snapshots.discard(job.working_snapshot_id)
+                self._active_snapshots.discard(normalized_path_key(job.working_snapshot_id))
+            if job.snapshot_lock is not None:
+                snapshot_lock = job.snapshot_lock
+                job.snapshot_lock = None
+                try:
+                    snapshot_lock.release()
+                except OSError:
+                    pass
 
     def _status_unlocked(self, job: _Job) -> dict[str, Any]:
         return {

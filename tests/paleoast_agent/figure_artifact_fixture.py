@@ -50,9 +50,17 @@ def figure_artifact_plugin(monkeypatch):
             return {"artifact_type": "figure"}
         return original_to_jsonable(value)
 
-    def save(self, working_root: Path, record: Any, payload: Any, matrix: Any) -> list[dict[str, Any]]:
+    def save(
+        self,
+        working_root: Path,
+        record: Any,
+        payload: Any,
+        matrix: Any,
+        *,
+        staging_root: Path | None = None,
+    ) -> list[dict[str, Any]]:
         save_calls.append({"run_id": record.run_id, "payload": payload})
-        return original_save(self, working_root, record, payload, matrix)
+        return original_save(self, working_root, record, payload, matrix, staging_root=staging_root)
 
     monkeypatch.setattr(analysis_module, "to_jsonable", to_jsonable)
     monkeypatch.setattr(ArtifactService, "save", save)

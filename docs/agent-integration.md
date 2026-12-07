@@ -81,6 +81,7 @@ Inspect a project and list available analyses:
 ```bash
 paleoast-agent project inspect --root /path/to/project
 paleoast-agent catalog list
+paleoast-agent catalog describe --name pca
 ```
 
 Create a base snapshot and a working copy:
@@ -155,10 +156,11 @@ dependency is exactly `mcp>=1.26,<2`.
 | `project_inspect` | none | Project name, revision, shape, label previews, and run count. |
 | `data_summary` | none | Project summary plus metadata counts. |
 | `catalog_list` | none | Available analysis names, categories, and descriptions. |
+| `catalog_describe` | `name` | Analysis category, description, and parameter schema. |
 | `snapshot_create` | `snapshot_id` | Create an immutable base snapshot. |
 | `snapshot_work` | `base_snapshot_id`, `working_snapshot_id` | Copy a base snapshot to a new working snapshot. |
-| `analysis_run` | `working_snapshot_id`, `analysis`, `params`, optional `seed` | Start a background analysis and return `job_id`. |
-| `workflow_run` | `working_snapshot_id`, `steps`, optional `seed` | Start a background recipe and return `job_id`. |
+| `analysis_run` | `working_snapshot_id`, `analysis`, `params`, optional `seed`, `timeout_s` | Start a background analysis and return `job_id`; timeout is a positive finite number of seconds. |
+| `workflow_run` | `working_snapshot_id`, `steps`, optional `seed`, `timeout_s` | Start a background recipe and return `job_id`; timeout is a positive finite number of seconds. |
 | `job_status` | `job_id` | Poll status, progress, result summaries, or typed errors. |
 | `job_cancel` | `job_id` | Request cancellation and return the resulting status. |
 | `artifact_read` | `working_snapshot_id`, `path` | Return artifact path, SHA-256, and resource URI. |
@@ -249,10 +251,13 @@ published analysis as well.
   remote API.
 - **Approval:** CLI/MCP apply and rollback operations only request approval.
   The GUI performs the mutation after a person approves. Pending approvals are
-  in memory and are invalidated if the GUI binds a different project.
+  in memory and are invalidated if the GUI binds a different project or its matrix/cache
+  state changes after export. Approval is bound to the exported GUI state hash.
 - **Audit:** audit entries contain hashes and key names, not raw parameter
-  values or Bridge tokens. They are an operational record, not a tamper-proof
-  security log.
+  values or Bridge tokens. CLI/MCP audit writes are best-effort: an audit I/O
+  failure is logged without changing an already-successful operation into a
+  failure. GUI Bridge responses expose `audit_error` separately. Audit records
+  are operational metadata, not a tamper-proof security log.
 
 ## 7. Rollback and conflict behavior
 
@@ -297,6 +302,7 @@ manual recovery.
 | `unsupported_project_version` | The project schema is newer than this PaleoAST build. | Use a matching PaleoAST version or re-export from the GUI. Do not hand-edit `schema_version`. |
 | MCP SDK import failure | The optional `agent` extra is missing or installed in another interpreter. | Run `python -m pip install ".[agent]"` with the same Python used for `paleoast-agent-mcp`, then check `paleoast-agent-mcp --help`. |
 | Approval remains `pending` | No person has decided in the GUI, or the GUI was restarted. | Return to the open preview/rollback dialog. Restarting loses in-memory approvals; request a new approval. |
+| `stale_approval` | GUI data changed after export or the Bridge rebound to another project. | Discard the old approval and export/request again from the current GUI state. |
 | `patch_not_applied` or `backup_missing` | The patch is not the active applied transaction, or its backup snapshot is missing. | Roll back the active patch first, or restore a known-good project copy. |
 | `path_escape` | A path is absolute, contains traversal/drive/ADS syntax, or uses an escaping symlink. | Use a project-relative path and keep all linked content inside the project root. |
 | `transaction_recovery_required` | The filesystem swap and restoration both failed. | Stop writing to the project, retain the reported transaction directory, and recover from its preserved roots with support. |

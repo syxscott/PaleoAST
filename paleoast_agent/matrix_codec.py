@@ -34,8 +34,16 @@ def encode_matrix(matrix: DataMatrix) -> dict[str, Any]:
     }
 
 
-def decode_matrix(payload: dict[str, Any]) -> DataMatrix:
-    if payload.get("format") != MATRIX_FORMAT:
+def _metadata_list(value: Any, expected_length: int, field: str) -> list[dict[str, Any]]:
+    if not isinstance(value, list) or len(value) != expected_length:
+        raise AgentError("invalid_matrix", f"Matrix {field} must contain one object per entry")
+    if not all(isinstance(item, dict) for item in value):
+        raise AgentError("invalid_matrix", f"Matrix {field} entries must be objects")
+    return value
+
+
+def decode_matrix(payload: Any) -> DataMatrix:
+    if not isinstance(payload, dict) or payload.get("format") != MATRIX_FORMAT:
         raise AgentError("invalid_matrix", "Unsupported matrix format")
     rows = payload.get("data")
     if not isinstance(rows, list) or not all(isinstance(row, list) for row in rows):
@@ -65,16 +73,33 @@ def decode_matrix(payload: dict[str, Any]) -> DataMatrix:
     if (
         not isinstance(row_labels, list)
         or not isinstance(col_labels, list)
+        or not all(isinstance(label, str) for label in row_labels)
+        or not all(isinstance(label, str) for label in col_labels)
         or len(row_labels) != len(data)
         or len(col_labels) != width
     ):
         raise AgentError("invalid_matrix", "Matrix labels do not match the data shape")
-    return DataMatrix(
-        data=data,
-        row_labels=payload["row_labels"],
-        col_labels=payload["col_labels"],
-        name=payload.get("name", "Unnamed"),
-        metadata=payload.get("metadata"),
-        specimen_metadata=payload.get("specimen_metadata"),
-        column_metadata=payload.get("column_metadata"),
+    name = payload.get("name", "Unnamed")
+    metadata = payload.get("metadata")
+    specimen_metadata = _metadata_list(
+        payload.get("specimen_metadata", [{} for _index in range(len(data))]), len(data), "specimen_metadata"
     )
+    column_metadata = _metadata_list(
+        payload.get("column_metadata", [{} for _index in range(width)]), width, "column_metadata"
+    )
+    if not isinstance(name, str):
+        raise AgentError("invalid_matrix", "Matrix name must be a string")
+    if metadata is not None and not isinstance(metadata, dict):
+        raise AgentError("invalid_matrix", "Matrix metadata must be an object")
+    try:
+        return DataMatrix(
+            data=data,
+            row_labels=row_labels,
+            col_labels=col_labels,
+            name=name,
+            metadata=metadata,
+            specimen_metadata=specimen_metadata,
+            column_metadata=column_metadata,
+        )
+    except Exception as exc:
+        raise AgentError("invalid_matrix", "Matrix payload cannot be constructed") from exc

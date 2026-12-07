@@ -81,8 +81,8 @@ def test_create_persists_initial_results_and_load_results(tmp_path):
     assert (root / "results" / "gui_alpha.json").exists()
     assert (root / "results" / "gui_bad_key.json").exists()
     assert store.load_results() == {
-        "gui_alpha": {"score": 1, "nested": [1, 2]},
-        "gui_bad_key": {"ok": True},
+        "alpha": {"score": 1, "nested": [1, 2]},
+        "bad/key": {"ok": True},
     }
     assert project.manifest["current_state"]["results"] == [
         "results/gui_alpha.json",
@@ -275,7 +275,7 @@ def test_failed_matrix_replace_restores_manifest_and_matrix(tmp_path, monkeypatc
             raise OSError("simulated matrix replace failure")
         return original_replace(source, destination)
 
-    monkeypatch.setattr("paleoast_agent.project.os.replace", fail_matrix_replace)
+    monkeypatch.setattr("paleoast_agent.paths.os.replace", fail_matrix_replace)
     with pytest.raises(OSError, match="simulated matrix replace failure"):
         store.save(project)
 

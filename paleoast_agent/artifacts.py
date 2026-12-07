@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -11,12 +13,21 @@ from visualization.pca_plot import PCAPlotter
 
 from .hashing import hash_file
 from .jsoncodec import loads_strict
+from .paths import atomic_write_bytes, checked_output_path
 from .project import ProjectStore
 from .runs import RunRecord
 
 
 class ArtifactService:
-    def save(self, working_root: Path, record: RunRecord, payload: Any, matrix: DataMatrix) -> list[dict[str, Any]]:
+    def save(
+        self,
+        working_root: Path,
+        record: RunRecord,
+        payload: Any,
+        matrix: DataMatrix,
+        *,
+        staging_root: Path | None = None,
+    ) -> list[dict[str, Any]]:
         figures: list[tuple[str, Figure]] = []
         if record.analysis == "pca":
             plotter = PCAPlotter()
@@ -28,20 +39,34 @@ class ArtifactService:
         elif isinstance(payload, Figure):
             figures.append((record.analysis, payload))
 
+        destination_root = Path(staging_root) if staging_root is not None else Path(working_root)
         artifacts: list[dict[str, Any]] = []
         for name, figure in figures:
             try:
                 for image_format in ("png", "svg"):
                     relative = Path("figures") / f"{record.run_id}_{name}.{image_format}"
-                    destination = working_root / relative
-                    export_figure(
-                        figure,
-                        str(destination),
-                        PlotExportOptions(format=image_format, dpi=300, background="white"),
+                    destination = checked_output_path(destination_root, relative)
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    descriptor, temporary_name = tempfile.mkstemp(
+                        prefix=f".{destination.name}.",
+                        suffix=f".{image_format}",
+                        dir=destination.parent,
                     )
+                    os.close(descriptor)
+                    temporary = Path(temporary_name)
+                    try:
+                        export_figure(
+                            figure,
+                            str(temporary),
+                            PlotExportOptions(format=image_format, dpi=300, background="white"),
+                        )
+                        atomic_write_bytes(destination, temporary.read_bytes())
+                    finally:
+                        temporary.unlink(missing_ok=True)
                     artifacts.append(
                         {
                             "path": relative.as_posix(),
+                            "kind": "figure",
                             "format": image_format,
                             "mime_type": "image/png" if image_format == "png" else "image/svg+xml",
                             "sha256": hash_file(destination),
@@ -49,7 +74,7 @@ class ArtifactService:
                     )
             finally:
                 figure.clear()
-        if artifacts:
+        if artifacts and staging_root is None:
             self._attach_manifest(working_root, record.run_id, artifacts)
         return artifacts
 
@@ -69,14 +94,15 @@ class ArtifactService:
 
     @staticmethod
     def _attach_manifest(working_root: Path, run_id: str, artifacts: list[dict[str, Any]]) -> None:
-        path = working_root / "manifests" / f"{run_id}.json"
+        store = ProjectStore(working_root)
+        relative = Path("manifests") / f"{run_id}.json"
+        path = checked_output_path(store.root, relative)
         manifest = loads_strict(path.read_text(encoding="utf-8"))
         manifest_artifacts = {item["path"]: item for item in manifest.get("artifacts", [])}
         for artifact in artifacts:
             manifest_artifacts[artifact["path"]] = artifact
         manifest["artifacts"] = list(manifest_artifacts.values())
-        ProjectStore.write_json(path, manifest)
-        store = ProjectStore(working_root)
+        store.write_json_at(relative, manifest)
         store.save(store.load())
 
 

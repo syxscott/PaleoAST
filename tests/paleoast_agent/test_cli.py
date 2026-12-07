@@ -513,6 +513,33 @@ def test_cli_workflow_saves_figure_artifacts_once(tmp_path, capsys, monkeypatch)
     assert len(plugin.save_calls) == 1
 
 
+def test_catalog_describe_emits_analysis_details(tmp_path, capsys):
+    assert main(["catalog", "describe", "--name", "pca"]) == 0
+
+    streams = capsys.readouterr()
+    assert streams.err == ""
+    detail = json.loads(streams.out)
+    assert detail["name"] == "pca"
+    assert detail["parameters"]
+    assert all({"name", "kind", "required", "default", "annotation"} <= set(item) for item in detail["parameters"])
+
+
+def test_catalog_describe_unknown_analysis_uses_argument_exit_code(capsys):
+    assert main(["catalog", "describe", "--name", "missing"]) == 2
+    assert_typed_error(capsys, "analysis_not_found")
+
+
+def test_corrupt_project_history_uses_argument_exit_code(tmp_path, capsys):
+    root = make_project(tmp_path)
+    manifest_path = root / "project.json"
+    manifest = read_json(manifest_path)
+    manifest["history"] = {}
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    assert main(["project", "inspect", "--root", str(root)]) == 2
+    assert_typed_error(capsys, "invalid_project")
+
+
 def test_agent_package_is_discoverable_for_non_editable_installs():
     pyproject = tomllib.loads((PROJECT_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     discovery = pyproject["tool"]["setuptools"]["packages"]["find"]

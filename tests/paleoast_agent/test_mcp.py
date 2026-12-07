@@ -32,6 +32,7 @@ EXPECTED_TOOLS = {
     "project_inspect",
     "data_summary",
     "catalog_list",
+    "catalog_describe",
     "snapshot_create",
     "snapshot_work",
     "analysis_run",
@@ -541,6 +542,54 @@ def test_bridge_tools_require_gui_approval_requests(
 
     assert result == {"status": "pending"}
     assert calls == [(server._paleoast_jobs.project_root, method, params)]
+
+
+def test_catalog_describe_returns_parameter_details(server: Any) -> None:
+    detail = call_tool(server, "catalog_describe", {"name": "pca"})
+
+    assert detail["name"] == "pca"
+    assert detail["parameters"]
+    assert all({"name", "kind", "required", "default", "annotation"} <= set(item) for item in detail["parameters"])
+
+
+def test_analysis_and_workflow_forward_mcp_timeout(server: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    submissions: list[tuple[str, float | None]] = []
+
+    def fake_submit(working_snapshot_id, analysis, params, seed=None, timeout_s=None):
+        submissions.append((analysis, timeout_s))
+        return "analysis-job"
+
+    def fake_workflow(working_snapshot_id, steps, seed=None, timeout_s=None):
+        submissions.append(("workflow", timeout_s))
+        return "workflow-job"
+
+    monkeypatch.setattr(server._paleoast_jobs, "submit", fake_submit)
+    monkeypatch.setattr(server._paleoast_jobs, "submit_workflow", fake_workflow)
+
+    assert call_tool(
+        server,
+        "analysis_run",
+        {"working_snapshot_id": "agent_001", "analysis": "pca", "params": {}, "timeout_s": 1.5},
+    ) == {"job_id": "analysis-job"}
+    assert call_tool(
+        server,
+        "workflow_run",
+        {"working_snapshot_id": "agent_001", "steps": [], "timeout_s": 2.5},
+    ) == {"job_id": "workflow-job"}
+    assert submissions == [("pca", 1.5), ("workflow", 2.5)]
+
+
+def test_wire_discovers_catalog_describe_and_timeout_arguments(project_root: Path, sdk_available: None) -> None:
+    async def scenario() -> None:
+        async with wire_session(project_root) as session:
+            tools = {tool.name: tool for tool in (await session.list_tools()).tools}
+            assert "catalog_describe" in tools
+            for name in ("analysis_run", "workflow_run"):
+                assert "timeout_s" in tools[name].inputSchema["properties"]
+            detail = await session.call_tool("catalog_describe", {"name": "pca"})
+            assert detail.structuredContent["name"] == "pca"
+
+    asyncio.run(scenario())
 
 
 def test_agent_extra_and_console_script_are_registered() -> None:

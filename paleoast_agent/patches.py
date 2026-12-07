@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 import re
 import shutil
 import tempfile
@@ -12,7 +11,14 @@ from .audit import AuditLog
 from .errors import AgentError
 from .hashing import hash_file
 from .jsoncodec import loads_strict
-from .paths import checked_project_path, ensure_tree_within_root, safe_relative_path
+from .paths import (
+    checked_output_path,
+    checked_project_path,
+    ensure_tree_within_root,
+    is_protected_project_path,
+    normalized_path_key,
+    safe_relative_path,
+)
 from .project import ProjectStore
 from .snapshots import SnapshotService, checked_identifier
 
@@ -48,11 +54,9 @@ class PatchService:
         working_files = {path.relative_to(working).as_posix(): path for path in working.rglob("*") if path.is_file()}
         changes: list[dict[str, Any]] = []
         for relative in sorted(set(base_files) | set(working_files)):
-            if relative in {"audit.jsonl", "agent-bridge.json"} or relative.startswith(
-                (".paleoast/", "snapshots/", "patches/")
-            ):
+            relative_path = safe_relative_path(relative)
+            if is_protected_project_path(relative_path):
                 continue
-            safe_relative_path(relative)
             if relative not in working_files:
                 changes.append({"op": "delete", "path": relative, "sha256": hash_file(base_files[relative])})
             elif relative not in base_files:
@@ -74,7 +78,7 @@ class PatchService:
             "input_hash": hash_file(matrix_path),
             "changes": changes,
         }
-        ProjectStore.write_json(patch_path, patch)
+        store.write_json_at(Path("patches") / f"{patch_id}.json", patch)
         return patch
 
     @staticmethod
@@ -167,18 +171,28 @@ class PatchService:
             shutil.copytree(store.root, staging, symlinks=True)
             ensure_tree_within_root(staging)
             working = checked_project_path(store.root, Path("snapshots") / patch["working_snapshot_id"])
-            for change in patch["changes"]:
+            ordered_changes = sorted(
+                (change for change in patch["changes"] if change["op"] == "delete"),
+                key=lambda change: change["path"],
+            ) + sorted(
+                (change for change in patch["changes"] if change["op"] != "delete"),
+                key=lambda change: change["path"],
+            )
+            for change in ordered_changes:
                 relative = safe_relative_path(change["path"])
-                checked_project_path(staging, relative)
-                destination = staging / relative
-                if destination.is_symlink():
-                    destination.unlink()
+                if is_protected_project_path(relative):
+                    raise AgentError("invalid_patch", "Patch cannot modify root infrastructure paths")
+                destination = PatchService._transaction_destination(staging, relative)
                 if change["op"] == "delete":
-                    destination.unlink(missing_ok=True)
-                else:
-                    source = checked_project_path(working, relative)
-                    destination.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(source, destination)
+                    PatchService._remove_path(destination)
+                    if destination.exists() or destination.is_symlink():
+                        raise AgentError("patch_apply_failed", f"Deleted path still exists: {relative.as_posix()}")
+                    continue
+                source = checked_project_path(working, relative)
+                PatchService._prepare_parent(staging, relative)
+                PatchService._remove_path(destination)
+                shutil.copy2(source, destination)
+                PatchService._verify_hash(destination, change["sha256"], relative.as_posix())
             ensure_tree_within_root(staging)
             project = ProjectStore(staging).load()
             project.manifest["revision"] += 1
@@ -190,10 +204,11 @@ class PatchService:
                 "backup_snapshot": backup_id,
                 "status": "applying",
             }
-            ProjectStore.write_json(staging / ".paleoast" / "apply-journal.json", journal)
+            ProjectStore(staging).write_json_at(".paleoast/apply-journal.json", journal)
+            PatchService.validate(store.root, patch_id, store.hash())
             PatchService._swap(store.root, staging, old_root)
             journal["status"] = "applied"
-            ProjectStore.write_json(store.root / ".paleoast" / "apply-journal.json", journal)
+            ProjectStore(store.root).write_json_at(".paleoast/apply-journal.json", journal)
             AuditLog(store.root).record("patch_apply", "gui", "succeeded", {"patch_id": patch_id}, approval_id)
             committed = True
             return {"status": "applied", "patch_id": patch_id, "revision": project.manifest["revision"]}
@@ -272,7 +287,7 @@ class PatchService:
         if not isinstance(approval_id, str) or not approval_id.strip():
             raise AgentError("approval_required", "GUI approval is required before rollback")
         store = ProjectStore(project_root)
-        journal_path = checked_project_path(store.root, ".paleoast/apply-journal.json")
+        journal_path = checked_output_path(store.root, ".paleoast/apply-journal.json")
         try:
             journal = loads_strict(journal_path.read_text(encoding="utf-8"))
         except FileNotFoundError as exc:
@@ -320,7 +335,7 @@ class PatchService:
             ProjectStore(staging).save(project)
             journal["rollback_approval_id"] = approval_id
             journal["status"] = "rolled_back"
-            ProjectStore.write_json(staging / ".paleoast" / "apply-journal.json", journal)
+            ProjectStore(staging).write_json_at(".paleoast/apply-journal.json", journal)
             PatchService._swap(store.root, staging, old_root)
             AuditLog(store.root).record("patch_rollback", "gui", "succeeded", {"patch_id": patch_id}, approval_id)
             committed = True
@@ -353,6 +368,29 @@ class PatchService:
                 shutil.rmtree(transaction, ignore_errors=True)
 
     @staticmethod
+    def _transaction_destination(root: Path, relative: Path) -> Path:
+        checked_output_path(root, relative.parent / f".{relative.name}.check")
+        return root / relative
+
+    @staticmethod
+    def _prepare_parent(root: Path, relative: Path) -> None:
+        current = root
+        for part in relative.parent.parts:
+            if part == ".":
+                continue
+            current = current / part
+            if current.exists() and not current.is_dir():
+                current.unlink()
+            current.mkdir(exist_ok=True)
+
+    @staticmethod
+    def _remove_path(path: Path) -> None:
+        if path.is_symlink() or path.is_file():
+            path.unlink(missing_ok=True)
+        elif path.exists():
+            shutil.rmtree(path)
+
+    @staticmethod
     def _verify_hash(source: Path, expected_hash: str, relative: str) -> None:
         actual_hash = hash_file(source) if source.is_file() else None
         if actual_hash != expected_hash:
@@ -370,7 +408,7 @@ class PatchService:
     def _load(root: Path, patch_id: str) -> dict[str, Any]:
         if not isinstance(patch_id, str) or not _SAFE_ID.fullmatch(patch_id):
             raise AgentError("invalid_identifier", "Invalid patch identifier")
-        patch_path = checked_project_path(root, Path("patches") / f"{patch_id}.json")
+        patch_path = checked_output_path(root, Path("patches") / f"{patch_id}.json")
         try:
             text = patch_path.read_text(encoding="utf-8")
         except FileNotFoundError as exc:
@@ -398,17 +436,26 @@ class PatchService:
             raise AgentError("invalid_patch", "Patch hashes must be lowercase SHA-256 hex digests")
         if not isinstance(patch["changes"], list):
             raise AgentError("invalid_patch", "Patch changes must be a list")
-        seen_paths: set[str] = set()
+        seen_paths: list[tuple[str, str]] = []
         for change in patch["changes"]:
             if not isinstance(change, dict) or not {"op", "path", "sha256"} <= set(change):
                 raise AgentError("invalid_patch", "Each patch change must include op, path, and sha256")
             if not isinstance(change["op"], str) or change["op"] not in _ALLOWED_OPS:
                 raise AgentError("invalid_patch", "Patch change operation is not supported")
             relative = safe_relative_path(change["path"])
-            path_key = os.path.normcase(relative.as_posix())
-            if path_key in seen_paths:
-                raise AgentError("invalid_patch", "Patch change paths must be unique")
-            seen_paths.add(path_key)
+            if is_protected_project_path(relative):
+                raise AgentError("invalid_patch", "Patch cannot modify root infrastructure paths")
+            path_key = normalized_path_key(relative.as_posix())
+            for existing_key, existing_op in seen_paths:
+                if path_key == existing_key:
+                    raise AgentError("invalid_patch", "Patch change paths must be unique")
+                if (
+                    change["op"] != "delete"
+                    and existing_op != "delete"
+                    and (path_key.startswith(existing_key + "/") or existing_key.startswith(path_key + "/"))
+                ):
+                    raise AgentError("invalid_patch", "Patch file paths cannot conflict as file and directory")
+            seen_paths.append((path_key, change["op"]))
             if not _is_sha256(change["sha256"]):
                 raise AgentError("invalid_patch", "Patch change hashes must be lowercase SHA-256 hex digests")
         return patch

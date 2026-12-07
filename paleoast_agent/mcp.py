@@ -129,6 +129,11 @@ def build_server(project_root: Path) -> FastMCP:
         return CatalogService().list()
 
     @server.tool()
+    @audited("catalog_describe")
+    def catalog_describe(name: str) -> dict[str, Any]:
+        return CatalogService().describe(name)
+
+    @server.tool()
     @audited("snapshot_create")
     def snapshot_create(snapshot_id: str) -> dict[str, Any]:
         return SnapshotService(ProjectStore(root)).create(snapshot_id)
@@ -146,8 +151,9 @@ def build_server(project_root: Path) -> FastMCP:
         analysis: str,
         params: dict[str, Any],
         seed: int | None = None,
+        timeout_s: float | None = None,
     ) -> dict[str, Any]:
-        return {"job_id": jobs.submit(working_snapshot_id, analysis, params, seed)}
+        return {"job_id": jobs.submit(working_snapshot_id, analysis, params, seed, timeout_s=timeout_s)}
 
     @server.tool()
     @audited("workflow_run")
@@ -155,8 +161,9 @@ def build_server(project_root: Path) -> FastMCP:
         working_snapshot_id: str,
         steps: list[dict[str, Any]],
         seed: int | None = None,
+        timeout_s: float | None = None,
     ) -> dict[str, Any]:
-        return {"job_id": jobs.submit_workflow(working_snapshot_id, steps, seed)}
+        return {"job_id": jobs.submit_workflow(working_snapshot_id, steps, seed, timeout_s=timeout_s)}
 
     @server.tool()
     @audited("job_status")

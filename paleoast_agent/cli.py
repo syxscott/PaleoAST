@@ -60,6 +60,8 @@ def build_parser() -> argparse.ArgumentParser:
     catalog = subparsers.add_parser("catalog")
     catalog_sub = catalog.add_subparsers(dest="action", required=True)
     catalog_sub.add_parser("list")
+    catalog_describe = catalog_sub.add_parser("describe")
+    catalog_describe.add_argument("--name", required=True)
 
     analysis = subparsers.add_parser("analysis")
     analysis_sub = analysis.add_subparsers(dest="action", required=True)
@@ -118,6 +120,8 @@ def _dispatch(args: argparse.Namespace) -> Any:
         return {"working_snapshot_id": args.id, "path": str(path)}
     if args.command == "catalog" and args.action == "list":
         return CatalogService().list()
+    if args.command == "catalog" and args.action == "describe":
+        return CatalogService().describe(args.name)
     if args.command == "analysis" and args.action == "run":
         params = loads_strict(args.params)
         working = _working_snapshot(args.root, args.work)

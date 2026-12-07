@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import secrets
 import threading
@@ -15,7 +16,8 @@ from PyQt6.QtNetwork import QHostAddress, QTcpServer, QTcpSocket
 from models.data_matrix import DataMatrix
 from paleoast_agent.audit import AuditLog
 from paleoast_agent.errors import AgentError
-from paleoast_agent.jsoncodec import loads_strict
+from paleoast_agent.jsoncodec import dumps_canonical, loads_strict, to_jsonable
+from paleoast_agent.matrix_codec import encode_matrix
 from paleoast_agent.patches import PatchService
 from paleoast_agent.project import ProjectStore
 from paleoast_agent.snapshots import SnapshotService
@@ -45,6 +47,9 @@ class AgentBridgeServer(QObject):
         self._server.newConnection.connect(self._on_new_connection)
         self._clients: dict[QTcpSocket, bytearray] = {}
         self._project_root: Path | None = None
+        self._gui_state_hash: str | None = None
+        self._gui_state_revision = 0
+        self._exported_gui_state_hash: str | None = None
         self._approvals: dict[str, dict[str, Any]] = {}
         self._lock = threading.RLock()
         self._closed = False
@@ -61,12 +66,23 @@ class AgentBridgeServer(QObject):
             self.port = self._server.serverPort()
             return self._connection_info()
 
-    def bind_project(self, project_root: Path) -> None:
+    def bind_project(self, project_root: Path, *, expected_gui_state_hash: str | None = None) -> None:
         root = Path(project_root).resolve()
         ProjectStore(root).load()
         with self._lock:
-            ProjectStore.write_json(
-                root / "agent-bridge.json",
+            current_gui_state_hash = self._current_gui_state_hash()
+            if expected_gui_state_hash is not None and current_gui_state_hash != expected_gui_state_hash:
+                raise AgentError(
+                    "stale_approval",
+                    "GUI data changed while the Agent project was being exported",
+                    {
+                        "reason": "gui_data_changed",
+                        "expected_gui_state_hash": expected_gui_state_hash,
+                        "actual_gui_state_hash": current_gui_state_hash,
+                    },
+                )
+            ProjectStore(root).write_json_at(
+                "agent-bridge.json",
                 {
                     "version": 1,
                     "project_root": str(root),
@@ -76,16 +92,45 @@ class AgentBridgeServer(QObject):
                 },
             )
             previous_root = self._project_root
+            previous_gui_state_hash = self._gui_state_hash
             self._project_root = root
             if previous_root is not None and previous_root != root:
                 self._invalidate_pending_approvals(previous_root)
                 self._remove_connection_file(previous_root)
+            elif current_gui_state_hash != previous_gui_state_hash:
+                self._invalidate_pending_approvals(root, "gui_data_changed")
+            if current_gui_state_hash != previous_gui_state_hash:
+                self._gui_state_revision += 1
+            self._gui_state_hash = current_gui_state_hash
+            self._exported_gui_state_hash = current_gui_state_hash
 
-    def _invalidate_pending_approvals(self, previous_root: Path) -> None:
+    @staticmethod
+    def _gui_state_digest(matrix: DataMatrix | None, results: dict[str, Any]) -> str | None:
+        if matrix is None:
+            return None
+        payload = {"matrix": encode_matrix(matrix), "results": to_jsonable(results)}
+        return hashlib.sha256(dumps_canonical(payload).encode("utf-8")).hexdigest()
+
+    def _current_gui_state_hash(self) -> str | None:
+        matrix, results = self._project_provider()
+        return self._gui_state_digest(matrix, results)
+
+    def _sync_gui_state(self, *, update_export_baseline: bool = False) -> str | None:
+        current_hash = self._current_gui_state_hash()
+        if current_hash != self._gui_state_hash:
+            self._gui_state_hash = current_hash
+            self._gui_state_revision += 1
+            if self._project_root is not None:
+                self._invalidate_pending_approvals(self._project_root, "gui_data_changed")
+        if update_export_baseline:
+            self._exported_gui_state_hash = current_hash
+        return current_hash
+
+    def _invalidate_pending_approvals(self, previous_root: Path, reason: str = "project_rebound") -> None:
         for approval_id, approval in self._approvals.items():
             if approval["status"] != "pending":
                 continue
-            error = self._stale_approval_error(approval)
+            error = self._stale_approval_error(approval, reason)
             approval["status"] = "rejected"
             approval["error"] = error.to_dict()
             audit_error = self._write_audit(
@@ -93,20 +138,24 @@ class AgentBridgeServer(QObject):
                 "patch_approval",
                 "gui",
                 "rejected",
-                {"patch_id": approval["patch_id"], "reason": "project_rebound"},
+                {"patch_id": approval["patch_id"], "reason": reason},
                 approval_id,
             )
             if audit_error is not None:
                 approval["audit_error"] = audit_error
 
-    def _stale_approval_error(self, approval: dict[str, Any]) -> AgentError:
+    def _stale_approval_error(self, approval: dict[str, Any], reason: str = "project_rebound") -> AgentError:
         return AgentError(
             "stale_approval",
-            "Approval belongs to a previous project binding",
+            "Approval belongs to a previous project binding"
+            if reason == "project_rebound"
+            else "GUI data changed after the Agent project was exported",
             {
-                "reason": "project_rebound",
+                "reason": reason,
                 "approval_project_root": approval["project_root"],
                 "current_project_root": str(self._project_root) if self._project_root is not None else None,
+                "expected_gui_state_hash": approval.get("gui_state_hash"),
+                "actual_gui_state_hash": self._gui_state_hash,
             },
         )
 
@@ -186,6 +235,7 @@ class AgentBridgeServer(QObject):
                 return self._failure(AgentError("invalid_parameters", "Bridge params must be a JSON object"))
             audit_method = method if method in _ALLOWED_METHODS else "unknown_method"
             try:
+                self._sync_gui_state()
                 self._validate_method_params(method, params)
                 result = self._dispatch(method, params)
             except Exception as exc:
@@ -271,15 +321,41 @@ class AgentBridgeServer(QObject):
         matrix, initial_results = self._project_provider()
         if matrix is None:
             raise AgentError("no_data", "Load data before exporting an Agent project")
+        gui_state_hash = self._gui_state_digest(matrix, initial_results)
         store = ProjectStore(root)
+        root_existed = root.exists()
         store.create(name=root.name, matrix=matrix, initial_results=initial_results)
-        self.bind_project(root)
-        SnapshotService(store).create("before_agent_001")
-        AuditLog(root).record("project_export", "gui", "succeeded", {"project_root": str(root)})
+        try:
+            SnapshotService(store).create("before_agent_001")
+            AuditLog(root).record("project_export", "gui", "succeeded", {"project_root": str(root)})
+            self.bind_project(root, expected_gui_state_hash=gui_state_hash)
+        except BaseException:
+            store._cleanup_failed_create(
+                root_existed,
+                ("data", "workflows", "results", "figures", "manifests", "snapshots", "patches", ".paleoast"),
+            )
+            raise
+        self._gui_state_hash = gui_state_hash
+        self._exported_gui_state_hash = gui_state_hash
         return {"project_root": str(root), "snapshot_id": "before_agent_001", "hash": store.hash()}
+
+    def _require_current_gui_state(self) -> str | None:
+        current_hash = self._sync_gui_state()
+        if self._exported_gui_state_hash is not None and current_hash != self._exported_gui_state_hash:
+            raise AgentError(
+                "stale_approval",
+                "GUI data changed after the Agent project was exported",
+                {
+                    "reason": "gui_data_changed",
+                    "expected_gui_state_hash": self._exported_gui_state_hash,
+                    "actual_gui_state_hash": current_hash,
+                },
+            )
+        return current_hash
 
     def _request_apply(self, patch_id: str) -> dict[str, Any]:
         store = self._store()
+        gui_state_hash = self._require_current_gui_state()
         preview = PatchService.preview(store.root, patch_id)
         PatchService.validate(store.root, patch_id)
         approval_id = uuid.uuid4().hex
@@ -296,12 +372,15 @@ class AgentBridgeServer(QObject):
                 "status": "pending",
                 "preview": copy.deepcopy(gui_preview),
                 "project_root": str(store.root),
+                "gui_state_hash": gui_state_hash,
+                "gui_state_revision": self._gui_state_revision,
             }
         self.approval_requested.emit(approval_id, gui_preview)
         return {"approval_id": approval_id, "status": "pending"}
 
     def _request_rollback(self, patch_id: str) -> dict[str, Any]:
         store = self._store()
+        gui_state_hash = self._require_current_gui_state()
         journal_path = store.root / ".paleoast" / "apply-journal.json"
         if not journal_path.exists():
             raise AgentError("patch_not_applied", "No applied patch is available for rollback")
@@ -325,6 +404,8 @@ class AgentBridgeServer(QObject):
                 "status": "pending",
                 "preview": copy.deepcopy(preview),
                 "project_root": str(store.root),
+                "gui_state_hash": gui_state_hash,
+                "gui_state_revision": self._gui_state_revision,
             }
         self.approval_requested.emit(approval_id, preview)
         return {"approval_id": approval_id, "status": "pending"}
@@ -350,7 +431,28 @@ class AgentBridgeServer(QObject):
                     approval["status"] = "rejected"
                     approval["error"] = error.to_dict()
                 raise error
+            current_gui_state_hash = self._sync_gui_state()
+            if approval["status"] == "pending" and approval.get("gui_state_hash") != current_gui_state_hash:
+                error = self._stale_approval_error(approval, "gui_data_changed")
+                approval["status"] = "rejected"
+                approval["error"] = error.to_dict()
+                audit_error = self._write_audit(
+                    project_root,
+                    "patch_approval",
+                    "gui",
+                    "rejected",
+                    {"patch_id": approval["patch_id"], "reason": "gui_data_changed"},
+                    approval_id,
+                )
+                if audit_error is not None:
+                    approval["audit_error"] = audit_error
+                raise error
             if approval["status"] != "pending":
+                error = approval.get("error")
+                if approved and isinstance(error, dict) and error.get("code") == "stale_approval":
+                    raise AgentError(
+                        "stale_approval", str(error.get("message", "Approval is stale")), error.get("details")
+                    )
                 return copy.deepcopy(approval)
             if not approved:
                 approval["status"] = "rejected"
@@ -417,6 +519,7 @@ class AgentBridgeServer(QObject):
                 )
                 if notification_audit_error is not None:
                     approval["audit_error"] = notification_audit_error
+            self._sync_gui_state(update_export_baseline=True)
             return copy.deepcopy(approval)
 
     def close(self) -> None:
