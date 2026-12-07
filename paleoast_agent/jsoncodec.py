@@ -53,7 +53,13 @@ def loads_strict(text: str) -> Any:
     def reject_constant(value: str) -> None:
         raise ValueError(f"non-standard JSON constant: {value}")
 
+    def parse_finite_float(value: str) -> float:
+        number = float(value)
+        if not math.isfinite(number):
+            raise ValueError(f"non-finite JSON number: {value}")
+        return number
+
     try:
-        return json.loads(text, parse_constant=reject_constant)
+        return json.loads(text, parse_constant=reject_constant, parse_float=parse_finite_float)
     except (json.JSONDecodeError, ValueError) as exc:
         raise AgentError("invalid_json", str(exc)) from exc

@@ -51,10 +51,14 @@ def decode_matrix(payload: dict[str, Any]) -> DataMatrix:
                 decoded.append(np.nan)
             elif isinstance(value, bool) or not isinstance(value, (int, float)):
                 raise AgentError("invalid_matrix", "Matrix cells must be numbers or null")
-            elif math.isinf(float(value)) or math.isnan(float(value)):
-                raise AgentError("invalid_matrix", "Matrix cells must be finite numbers or null")
             else:
-                decoded.append(float(value))
+                try:
+                    number = float(value)
+                except OverflowError as exc:
+                    raise AgentError("invalid_matrix", "Matrix cells must be finite numbers or null") from exc
+                if not math.isfinite(number):
+                    raise AgentError("invalid_matrix", "Matrix cells must be finite numbers or null")
+                decoded.append(number)
         data.append(decoded)
     row_labels = payload.get("row_labels")
     col_labels = payload.get("col_labels")
