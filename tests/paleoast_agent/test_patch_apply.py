@@ -514,3 +514,25 @@ def test_apply_delete_unlinks_symlink_without_deleting_target(tmp_path):
     assert not link.exists()
     assert not link.is_symlink()
     assert target.read_text(encoding="utf-8") == "target"
+
+
+def test_apply_preserves_preexisting_snapshot_when_generated_backup_id_collides(tmp_path, monkeypatch):
+    root = applied_project(tmp_path)
+    backup_id = "before_apply_agent_001_deadbeef"
+    snapshots = SnapshotService(ProjectStore(root))
+    snapshots.create(backup_id)
+    marker = root / "snapshots" / backup_id / "keep.txt"
+    marker.write_text("keep", encoding="utf-8")
+
+    class FixedUUID:
+        hex = "deadbeef" + "0" * 24
+
+    monkeypatch.setattr("paleoast_agent.patches.uuid4", lambda: FixedUUID())
+
+    with pytest.raises(AgentError) as caught:
+        PatchService.apply(root, "agent_001", "approval_001")
+
+    assert caught.value.code == "snapshot_exists"
+    assert marker.read_text(encoding="utf-8") == "keep"
+    assert (root / "snapshots" / backup_id).is_dir()
+    assert ProjectStore(root).load().manifest["revision"] == 1

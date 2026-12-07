@@ -160,8 +160,10 @@ class PatchService:
         backup_id = f"before_apply_{patch_id[:32]}_{uuid4().hex[:8]}"
         preserve_transaction = False
         committed = False
+        backup_created = False
         try:
             SnapshotService(store).create(backup_id)
+            backup_created = True
             shutil.copytree(store.root, staging, symlinks=True)
             ensure_tree_within_root(staging)
             working = checked_project_path(store.root, Path("snapshots") / patch["working_snapshot_id"])
@@ -217,7 +219,8 @@ class PatchService:
                         {"transaction": str(transaction)},
                     ) from exc
                 raise
-            PatchService._discard_apply_backup(store, backup_id)
+            if backup_created:
+                PatchService._discard_apply_backup(store, backup_id)
             raise
         finally:
             if PatchService._can_cleanup_transaction(store.root, transaction, preserve_transaction, committed):
