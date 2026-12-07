@@ -6,6 +6,7 @@ import shutil
 import tempfile
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from .audit import AuditLog
 from .errors import AgentError
@@ -153,19 +154,23 @@ class PatchService:
         store = ProjectStore(project_root)
         patch = PatchService._load(store.root, patch_id)
         PatchService.validate(store.root, patch_id)
-        backup_id = f"before_apply_{patch_id}"
-        backup_created = PatchService._ensure_apply_backup(store, patch, backup_id)
         transaction = Path(tempfile.mkdtemp(prefix=f".{store.root.name}-agent-", dir=store.root.parent))
         staging = transaction / "staging"
         old_root = transaction / "old-root"
+        backup_id = f"before_apply_{patch_id[:32]}_{uuid4().hex[:8]}"
         preserve_transaction = False
+        committed = False
         try:
+            SnapshotService(store).create(backup_id)
             shutil.copytree(store.root, staging, symlinks=True)
             ensure_tree_within_root(staging)
             working = checked_project_path(store.root, Path("snapshots") / patch["working_snapshot_id"])
             for change in patch["changes"]:
                 relative = safe_relative_path(change["path"])
-                destination = checked_project_path(staging, relative)
+                checked_project_path(staging, relative)
+                destination = staging / relative
+                if destination.is_symlink():
+                    destination.unlink()
                 if change["op"] == "delete":
                     destination.unlink(missing_ok=True)
                 else:
@@ -188,44 +193,35 @@ class PatchService:
             journal["status"] = "applied"
             ProjectStore.write_json(store.root / ".paleoast" / "apply-journal.json", journal)
             AuditLog(store.root).record("patch_apply", "gui", "succeeded", {"patch_id": patch_id}, approval_id)
+            committed = True
             return {"status": "applied", "patch_id": patch_id, "revision": project.manifest["revision"]}
-        except Exception as exc:
+        except BaseException as exc:
             if old_root.exists():
                 try:
                     PatchService._restore_root(store.root, old_root, transaction)
-                except Exception as restore_exc:
+                except BaseException as restore_exc:
                     preserve_transaction = True
-                    raise AgentError(
-                        "transaction_recovery_required",
-                        "Apply restoration failed; transaction evidence was preserved",
-                        {"transaction": str(transaction)},
-                    ) from restore_exc
+                    if isinstance(exc, Exception):
+                        raise AgentError(
+                            "transaction_recovery_required",
+                            "Apply restoration failed; transaction evidence was preserved",
+                            {"transaction": str(transaction)},
+                        ) from restore_exc
+                    raise exc
             elif not store.root.exists():
                 preserve_transaction = True
-                raise AgentError(
-                    "transaction_recovery_required",
-                    "Apply left the project root unavailable; transaction evidence was preserved",
-                    {"transaction": str(transaction)},
-                ) from exc
-            if backup_created:
-                PatchService._discard_apply_backup(store, backup_id)
+                if isinstance(exc, Exception):
+                    raise AgentError(
+                        "transaction_recovery_required",
+                        "Apply left the project root unavailable; transaction evidence was preserved",
+                        {"transaction": str(transaction)},
+                    ) from exc
+                raise
+            PatchService._discard_apply_backup(store, backup_id)
             raise
         finally:
-            if not preserve_transaction:
+            if PatchService._can_cleanup_transaction(store.root, transaction, preserve_transaction, committed):
                 shutil.rmtree(transaction, ignore_errors=True)
-
-    @staticmethod
-    def _ensure_apply_backup(store: ProjectStore, patch: dict[str, Any], backup_id: str) -> bool:
-        backup = checked_project_path(store.root, Path("snapshots") / backup_id)
-        if backup.exists() or backup.is_symlink():
-            if backup.is_symlink() or not backup.is_dir():
-                raise AgentError("snapshot_exists", f"Snapshot already exists: {backup_id}")
-            ensure_tree_within_root(backup)
-            if SnapshotService(store).hash(backup_id) == patch["base_hash"]:
-                return False
-            shutil.rmtree(backup)
-        SnapshotService(store).create(backup_id)
-        return True
 
     @staticmethod
     def _discard_apply_backup(store: ProjectStore, backup_id: str) -> None:
@@ -235,15 +231,23 @@ class PatchService:
                 backup.unlink(missing_ok=True)
             elif backup.exists():
                 shutil.rmtree(backup)
-        except Exception:
+        except BaseException:
             pass
+
+    @staticmethod
+    def _can_cleanup_transaction(root: Path, transaction: Path, preserve_transaction: bool, committed: bool) -> bool:
+        if preserve_transaction or not root.exists():
+            return False
+        if committed:
+            return True
+        return not (transaction / "old-root").exists() and not (transaction / "failed-root").exists()
 
     @staticmethod
     def _swap(root: Path, staging: Path, old_root: Path) -> None:
         root.rename(old_root)
         try:
             staging.rename(root)
-        except Exception:
+        except BaseException:
             old_root.rename(root)
             raise
 
@@ -257,6 +261,8 @@ class PatchService:
         old_root.rename(root)
         ensure_tree_within_root(root)
         ProjectStore(root).load()
+        if failed_root.exists():
+            shutil.rmtree(failed_root)
 
     @staticmethod
     def rollback(project_root: Path, patch_id: str, approval_id: str) -> dict[str, Any]:
@@ -290,6 +296,7 @@ class PatchService:
         staging = transaction / "staging"
         old_root = transaction / "old-root"
         preserve_transaction = False
+        committed = False
         try:
             shutil.copytree(backup, staging, symlinks=True)
             for runtime_name in ("audit.jsonl", "agent-bridge.json"):
@@ -313,28 +320,33 @@ class PatchService:
             ProjectStore.write_json(staging / ".paleoast" / "apply-journal.json", journal)
             PatchService._swap(store.root, staging, old_root)
             AuditLog(store.root).record("patch_rollback", "gui", "succeeded", {"patch_id": patch_id}, approval_id)
+            committed = True
             return {"status": "rolled_back", "patch_id": patch_id}
-        except Exception as exc:
+        except BaseException as exc:
             if old_root.exists():
                 try:
                     PatchService._restore_root(store.root, old_root, transaction)
-                except Exception as restore_exc:
+                except BaseException as restore_exc:
                     preserve_transaction = True
-                    raise AgentError(
-                        "transaction_recovery_required",
-                        "Rollback restoration failed; transaction evidence was preserved",
-                        {"transaction": str(transaction)},
-                    ) from restore_exc
+                    if isinstance(exc, Exception):
+                        raise AgentError(
+                            "transaction_recovery_required",
+                            "Rollback restoration failed; transaction evidence was preserved",
+                            {"transaction": str(transaction)},
+                        ) from restore_exc
+                    raise exc
             elif not store.root.exists():
                 preserve_transaction = True
-                raise AgentError(
-                    "transaction_recovery_required",
-                    "Rollback left the project root unavailable; transaction evidence was preserved",
-                    {"transaction": str(transaction)},
-                ) from exc
+                if isinstance(exc, Exception):
+                    raise AgentError(
+                        "transaction_recovery_required",
+                        "Rollback left the project root unavailable; transaction evidence was preserved",
+                        {"transaction": str(transaction)},
+                    ) from exc
+                raise
             raise
         finally:
-            if not preserve_transaction:
+            if PatchService._can_cleanup_transaction(store.root, transaction, preserve_transaction, committed):
                 shutil.rmtree(transaction, ignore_errors=True)
 
     @staticmethod
