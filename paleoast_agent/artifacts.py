@@ -20,7 +20,9 @@ class ArtifactService:
         figures: list[tuple[str, Figure]] = []
         if record.analysis == "pca":
             plotter = PCAPlotter()
-            if payload.scores.shape[1] >= 2:
+            if payload.scores.shape[1] == 1:
+                figures.append(("pca_scores", self._plot_scores_1d(payload)))
+            elif payload.scores.shape[1] >= 2:
                 figures.append(("pca_scores", plotter.plot_scores(payload, labels=matrix.row_labels)))
             figures.append(("pca_scree", plotter.plot_scree(payload)))
         elif isinstance(payload, Figure):
@@ -50,6 +52,20 @@ class ArtifactService:
         if artifacts:
             self._attach_manifest(working_root, record.run_id, artifacts)
         return artifacts
+
+    @staticmethod
+    def _plot_scores_1d(payload: Any) -> Figure:
+        figure = Figure(figsize=(8, 6))
+        axis = figure.add_subplot(111)
+        scores = payload.scores[:, 0]
+        axis.plot(scores, [0.0] * len(scores), "o", color="tab:blue")
+        axis.axhline(0.0, color="gray", linewidth=0.5)
+        axis.set_xlabel("PC1 score")
+        axis.set_ylabel("Baseline")
+        axis.set_title("PCA PC1 Scores (1-D)")
+        axis.grid(True, linestyle="--", alpha=0.3)
+        figure.tight_layout()
+        return figure
 
     @staticmethod
     def _attach_manifest(working_root: Path, run_id: str, artifacts: list[dict[str, Any]]) -> None:

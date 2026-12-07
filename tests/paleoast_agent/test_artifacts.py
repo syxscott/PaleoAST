@@ -76,6 +76,31 @@ def test_pca_artifacts_are_written_and_hashed(tmp_path: Path) -> None:
     assert len(paths) == len(set(paths))
 
 
+def test_single_component_pca_exports_scores_and_scree(tmp_path: Path) -> None:
+    work = working_project(tmp_path)
+    record = AnalysisService().run(work, "pca", {"n_components": 1})
+    project = ProjectStore(work).load()
+
+    artifacts = ArtifactService().save(work, record, record.payload, project.matrix)
+
+    assert {item["path"] for item in artifacts} == {
+        f"figures/{record.run_id}_pca_scores.png",
+        f"figures/{record.run_id}_pca_scores.svg",
+        f"figures/{record.run_id}_pca_scree.png",
+        f"figures/{record.run_id}_pca_scree.svg",
+    }
+    manifest = read_json(work / "manifests" / f"{record.run_id}.json")
+    manifest_artifacts = {item["path"]: item for item in manifest["artifacts"]}
+    updated_project = ProjectStore(work).load()
+    for item in artifacts:
+        destination = work / item["path"]
+        assert destination.is_file()
+        assert destination.stat().st_size > 0
+        assert item["sha256"] == hashlib.sha256(destination.read_bytes()).hexdigest()
+        assert manifest_artifacts[item["path"]]["sha256"] == item["sha256"]
+        assert item["path"] in updated_project.manifest["current_state"]["figures"]
+
+
 def test_non_pca_figure_payload_is_exported(tmp_path: Path) -> None:
     work = working_project(tmp_path)
     record = RunRecord(run_id="generic_001", analysis="custom_plot", status="succeeded", summary="Custom plot")
