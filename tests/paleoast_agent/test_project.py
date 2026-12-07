@@ -1,4 +1,5 @@
 import json
+import os
 
 import pytest
 
@@ -252,6 +253,68 @@ def test_initial_result_filename_collisions_are_rejected(tmp_path):
             name="demo",
             matrix=make_matrix(),
             initial_results={"a/b": {"value": 1}, "a?b": {"value": 2}},
+        )
+
+    assert caught.value.code == "result_name_collision"
+    assert not root.exists()
+
+
+def test_failed_matrix_replace_restores_manifest_and_matrix(tmp_path, monkeypatch):
+    root = tmp_path / "demo"
+    store = ProjectStore(root)
+    project = store.create(name="demo", matrix=make_matrix())
+    manifest_path = root / "project.json"
+    matrix_path = root / "data" / "matrix.json"
+    manifest_before = manifest_path.read_bytes()
+    matrix_before = matrix_path.read_bytes()
+    project.matrix.raw_data[0, 0] = 99.0
+    original_replace = os.replace
+
+    def fail_matrix_replace(source, destination):
+        if str(destination) == str(matrix_path):
+            raise OSError("simulated matrix replace failure")
+        return original_replace(source, destination)
+
+    monkeypatch.setattr("paleoast_agent.project.os.replace", fail_matrix_replace)
+    with pytest.raises(OSError, match="simulated matrix replace failure"):
+        store.save(project)
+
+    assert manifest_path.read_bytes() == manifest_before
+    assert matrix_path.read_bytes() == matrix_before
+    assert store.load().matrix.data.tolist() == [[1.0, 2.0], [3.0, 4.0]]
+
+
+def test_failed_create_removes_root_temp_for_existing_empty_root(tmp_path, monkeypatch):
+    root = tmp_path / "demo"
+    root.mkdir()
+    store = ProjectStore(root)
+    original_write_json = ProjectStore.write_json
+
+    def fail_matrix_write(path, payload):
+        if path.name == "matrix.json":
+            (root / "project.json.tmp").write_text("partial", encoding="utf-8")
+            raise OSError("simulated matrix write failure")
+        return original_write_json(path, payload)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ProjectStore, "write_json", staticmethod(fail_matrix_write))
+        with pytest.raises(OSError, match="simulated matrix write failure"):
+            store.create(name="demo", matrix=make_matrix())
+
+    assert list(root.iterdir()) == []
+    project = store.create(name="demo", matrix=make_matrix())
+    assert project.manifest["format"] == "paleoast_project_v1"
+
+
+def test_initial_result_filename_collisions_are_case_insensitive(tmp_path):
+    root = tmp_path / "demo"
+    store = ProjectStore(root)
+
+    with pytest.raises(AgentError) as caught:
+        store.create(
+            name="demo",
+            matrix=make_matrix(),
+            initial_results={"A": {"value": 1}, "a": {"value": 2}},
         )
 
     assert caught.value.code == "result_name_collision"

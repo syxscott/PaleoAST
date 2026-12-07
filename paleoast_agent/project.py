@@ -52,11 +52,12 @@ class ProjectStore:
         for key, value in (initial_results or {}).items():
             safe_key = re.sub(r"[^A-Za-z0-9_.-]", "_", str(key))[:80] or "result"
             filename = f"gui_{safe_key}.json"
-            if filename in result_names:
+            normalized_filename = os.path.normcase(filename)
+            if normalized_filename in result_names:
                 raise AgentError(
                     "result_name_collision", f"Initial result names collide after sanitization: {filename}"
                 )
-            result_names.add(filename)
+            result_names.add(normalized_filename)
             payload = to_jsonable(value)
             dumps_canonical(payload)
             prepared_results.append((filename, payload))
@@ -97,7 +98,8 @@ class ProjectStore:
             return
         for directory in directories:
             shutil.rmtree(self.root / directory, ignore_errors=True)
-        (self.root / "project.json").unlink(missing_ok=True)
+        for filename in ("project.json", "project.json.tmp", "project.json.tmp.tmp"):
+            (self.root / filename).unlink(missing_ok=True)
 
     def load(self, root: Path | None = None) -> Project:
         base = Path(root).resolve() if root is not None else self.root
@@ -132,8 +134,34 @@ class ProjectStore:
         project.manifest["current_state"]["manifests"] = sorted(
             path.relative_to(project.root).as_posix() for path in (project.root / "manifests").glob("*.json")
         )
-        self.write_json(project.root / "project.json", project.manifest)
-        self.write_json(matrix_path, matrix_payload)
+        manifest_path = project.root / "project.json"
+        self._write_json_pair(((manifest_path, project.manifest), (matrix_path, matrix_payload)))
+
+    @classmethod
+    def _write_json_pair(cls, entries: tuple[tuple[Path, Any], ...]) -> None:
+        previous: dict[Path, bytes | None] = {}
+        staged: list[Path] = []
+        replaced: list[Path] = []
+        try:
+            for path, payload in entries:
+                previous[path] = path.read_bytes() if path.exists() else None
+                temporary = path.with_suffix(path.suffix + ".tmp")
+                staged.append(temporary)
+                cls.write_json(temporary, payload)
+            for index, entry in enumerate(entries):
+                os.replace(staged[index], entry[0])
+                replaced.append(entry[0])
+        except Exception:
+            for path in reversed(replaced):
+                prior = previous[path]
+                if prior is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    path.write_bytes(prior)
+            raise
+        finally:
+            for temporary in staged:
+                temporary.unlink(missing_ok=True)
 
     def load_results(self) -> dict[str, Any]:
         project = self.load()
@@ -160,5 +188,9 @@ class ProjectStore:
     def write_json(path: Path, payload: Any) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         temporary = path.with_suffix(path.suffix + ".tmp")
-        temporary.write_text(dumps_canonical(payload), encoding="utf-8")
-        os.replace(temporary, path)
+        try:
+            temporary.write_text(dumps_canonical(payload), encoding="utf-8")
+            os.replace(temporary, path)
+        except Exception:
+            temporary.unlink(missing_ok=True)
+            raise
