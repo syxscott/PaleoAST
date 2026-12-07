@@ -97,6 +97,7 @@ paleoast = "main:main"
 # instead of whatever spreadsheet happens to be open, and that a long
 # run is not sitting behind a window that can be closed by accident.
 paleoast-run = "utils.script_cli:main"
+paleoast-agent = "paleoast_agent.cli:main"
 
 [tool.setuptools]
 # ``main.py`` and ``plot_export.py`` are top-level modules, not packages.
