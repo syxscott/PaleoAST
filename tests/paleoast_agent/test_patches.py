@@ -107,6 +107,9 @@ def test_create_rejects_invalid_patch_ids(tmp_path, patch_id):
         "/absolute",
         "C:/absolute",
         "C:relative",
+        "data/C:/escape",
+        "data/C:escape",
+        "data/file:stream",
         r"\\server\share",
         r"data\matrix.json",
         "data/" + chr(0) + "matrix.json",
@@ -185,6 +188,19 @@ def test_load_rejects_malformed_changes(tmp_path, change, code):
         PatchService.preview(root, "agent_001")
 
     assert caught.value.code == code
+
+
+@pytest.mark.parametrize("relative", ["data/C:/escape", "data/C:escape", "data/file:stream"])
+def test_load_rejects_embedded_drive_or_ads_paths(tmp_path, relative):
+    root = patch_project(tmp_path)
+    patch = PatchService.create(root, "base_001", "agent_001", "agent_001")
+    patch["changes"] = [{"op": "add", "path": relative, "sha256": "0" * 64}]
+    write_patch(root, patch)
+
+    with pytest.raises(AgentError) as caught:
+        PatchService._load(root, "agent_001")
+
+    assert caught.value.code == "path_escape"
 
 
 def test_load_rejects_duplicate_change_paths(tmp_path):

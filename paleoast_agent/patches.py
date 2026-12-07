@@ -2,13 +2,13 @@ from __future__ import annotations
 
 import os
 import re
-from pathlib import Path, PurePosixPath, PureWindowsPath
+from pathlib import Path
 from typing import Any
 
 from .errors import AgentError
 from .hashing import hash_file
 from .jsoncodec import loads_strict
-from .paths import checked_project_path, ensure_tree_within_root
+from .paths import checked_project_path, ensure_tree_within_root, safe_relative_path
 from .project import ProjectStore
 from .snapshots import SnapshotService, checked_identifier
 
@@ -17,25 +17,6 @@ _SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _ALLOWED_OPS = {"add", "modify", "delete"}
 _RUN_SUMMARY_FIELDS = ("run_id", "analysis", "status", "summary", "warnings", "error")
-
-
-def safe_relative_path(value: str) -> Path:
-    if not isinstance(value, str):
-        raise AgentError("path_escape", "Patch paths must be safe project-relative paths")
-    path = PurePosixPath(value)
-    windows = PureWindowsPath(value)
-    if (
-        not value
-        or value == "."
-        or path.is_absolute()
-        or windows.is_absolute()
-        or windows.drive
-        or ".." in path.parts
-        or "\\" in value
-        or chr(0) in value
-    ):
-        raise AgentError("path_escape", "Patch paths must be safe project-relative paths")
-    return Path(*path.parts)
 
 
 def _is_sha256(value: Any) -> bool:

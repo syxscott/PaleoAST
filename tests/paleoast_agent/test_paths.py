@@ -16,6 +16,14 @@ def test_project_path_rejects_traversal_and_drive_paths(tmp_path):
     assert caught.value.code == "path_escape"
 
 
+@pytest.mark.parametrize("relative", ["data/C:/escape", "data/C:escape", "data/file:stream"])
+def test_project_path_rejects_embedded_drive_or_ads_segments(tmp_path, relative):
+    with pytest.raises(AgentError) as caught:
+        checked_project_path(tmp_path, relative)
+
+    assert caught.value.code == "path_escape"
+
+
 def test_project_path_rejects_symlink_escape(tmp_path):
     root = tmp_path / "project"
     outside = tmp_path / "outside"
