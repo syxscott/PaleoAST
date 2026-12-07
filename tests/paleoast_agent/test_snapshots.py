@@ -179,6 +179,74 @@ def test_snapshot_operations_reject_snapshot_symlink_escape(tmp_path):
     assert not (project_store.root / "snapshots" / "agent_001").exists()
 
 
+def test_create_rejects_relative_symlink_that_escapes_copied_target(tmp_path):
+    project_store = store(tmp_path)
+    link = project_store.root / "a" / "b" / "link"
+    link.parent.mkdir(parents=True)
+    try:
+        link.symlink_to(f"../../../{project_store.root.name}/data", target_is_directory=True)
+    except OSError:
+        pytest.skip("symlink creation is not permitted on this host")
+    assert link.resolve() == project_store.root / "data"
+    snapshots = SnapshotService(project_store)
+    target = project_store.root / "snapshots" / "base_001"
+
+    with pytest.raises(AgentError) as caught:
+        snapshots.create("base_001")
+
+    assert caught.value.code == "path_escape"
+    assert not target.exists()
+    link.unlink()
+    result = snapshots.create("base_001")
+    assert result["snapshot_id"] == "base_001"
+    assert (target / "project.json").is_file()
+
+
+def test_working_copy_rejects_relative_symlink_that_resolves_back_to_base(tmp_path):
+    project_store = store(tmp_path)
+    snapshots = SnapshotService(project_store)
+    snapshots.create("base_001")
+    base_root = project_store.root / "snapshots" / "base_001"
+    link = base_root / "a" / "b" / "link"
+    link.parent.mkdir(parents=True)
+    try:
+        link.symlink_to("../../../base_001/data", target_is_directory=True)
+    except OSError:
+        pytest.skip("symlink creation is not permitted on this host")
+    assert link.resolve() == base_root / "data"
+    target = project_store.root / "snapshots" / "agent_001"
+
+    with pytest.raises(AgentError) as caught:
+        snapshots.create_working_copy("base_001", "agent_001")
+
+    assert caught.value.code == "path_escape"
+    assert not target.exists()
+    link.unlink()
+    working_copy = snapshots.create_working_copy("base_001", "agent_001")
+    assert working_copy == target
+    assert (target / "project.json").is_file()
+
+
+def test_working_copy_preserves_self_contained_relative_symlink(tmp_path):
+    project_store = store(tmp_path)
+    snapshots = SnapshotService(project_store)
+    snapshots.create("base_001")
+    base_root = project_store.root / "snapshots" / "base_001"
+    link = base_root / "a" / "b" / "link"
+    link.parent.mkdir(parents=True)
+    try:
+        link.symlink_to("../../data", target_is_directory=True)
+    except OSError:
+        pytest.skip("symlink creation is not permitted on this host")
+    assert link.resolve() == base_root / "data"
+
+    working_copy = snapshots.create_working_copy("base_001", "agent_001")
+    copied_link = working_copy / "a" / "b" / "link"
+
+    assert copied_link.is_symlink()
+    assert copied_link.resolve() == working_copy / "data"
+
+
 def test_create_rejects_snapshot_target_symlink_escape(tmp_path):
     project_store = store(tmp_path)
     outside = tmp_path / "outside"

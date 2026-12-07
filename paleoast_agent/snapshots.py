@@ -72,6 +72,7 @@ class SnapshotService:
                 ignore=shutil.ignore_patterns(*HASH_EXCLUDES),
                 symlinks=True,
             )
+            ensure_tree_within_root(target)
             return {"snapshot_id": identifier, "hash": self.hash(identifier)}
         except Exception:
             _remove_partial_target(target)
@@ -86,6 +87,7 @@ class SnapshotService:
         ensure_tree_within_root(source)
         try:
             shutil.copytree(source, target, symlinks=True)
+            ensure_tree_within_root(target)
         except Exception:
             _remove_partial_target(target)
             raise
