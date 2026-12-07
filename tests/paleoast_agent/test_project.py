@@ -306,6 +306,7 @@ def test_failed_create_removes_root_temp_for_existing_empty_root(tmp_path, monke
     assert project.manifest["format"] == "paleoast_project_v1"
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows filenames are case-insensitive")
 def test_initial_result_filename_collisions_are_case_insensitive(tmp_path):
     root = tmp_path / "demo"
     store = ProjectStore(root)
