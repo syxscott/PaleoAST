@@ -796,7 +796,6 @@ class NavigationTree(QWidget):
         """Setup signal connections."""
         self._tree.itemClicked.connect(self._on_item_clicked)
         self._tree.itemDoubleClicked.connect(self._on_item_double_clicked)
-        self._tree.itemActivated.connect(self._on_item_activated)
         self._tree.installEventFilter(self)
 
     def _on_item_activated(self, item: QTreeWidgetItem, column: int) -> None:
@@ -805,8 +804,14 @@ class NavigationTree(QWidget):
             self._on_item_clicked(item, column)
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
-        """Activate the current leaf with Space as well as Enter."""
-        if watched is self._tree and event.type() == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Space:
+        """Activate the current leaf with Space, Return or Enter.
+
+        ``QTreeWidget.itemActivated`` is platform-dependent for Return, so
+        handle the keys explicitly and consume the event to avoid a second
+        activation on platforms that also emit the native signal.
+        """
+        activation_keys = {Qt.Key.Key_Space, Qt.Key.Key_Return, Qt.Key.Key_Enter}
+        if watched is self._tree and event.type() == QEvent.Type.KeyPress and event.key() in activation_keys:
             item = self._tree.currentItem()
             if item is not None and item.childCount() == 0:
                 self._on_item_activated(item, self._tree.currentColumn())
@@ -839,8 +844,8 @@ class NavigationTree(QWidget):
         Handle item double-click.
 
         Double-click on item with children toggles expansion.
-        Leaf activation is handled by ``itemActivated`` so a double-click
-        cannot emit the business action twice.
+        Leaf activation comes from ``itemClicked`` or explicit key handling,
+        so a double-click cannot emit the business action twice.
         """
         nav_item = getattr(item, "_nav_item", None)
         if not nav_item:

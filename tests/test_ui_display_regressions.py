@@ -197,7 +197,8 @@ def test_phyloanova_group_input_is_not_crushed(qapp):
 # ---------------------------------------------------------------------------
 
 
-def test_navigation_tree_activates_leaf_with_return(qapp):
+@pytest.mark.parametrize("key", [Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space])
+def test_navigation_tree_activates_leaf_with_keyboard(qapp, key):
     from views.ui_navigation import NavigationTree
 
     tree = NavigationTree()
@@ -207,10 +208,13 @@ def test_navigation_tree_activates_leaf_with_return(qapp):
             for index in range(tree._tree.topLevelItemCount())
             for item in _leaf_items(tree._tree.topLevelItem(index))
         )
+        _show(tree, qapp, 360, 240)
         tree._tree.setCurrentItem(leaf)
+        tree._tree.setFocus()
+        qapp.processEvents()
         activated = []
         tree.itemClicked.connect(activated.append)
-        QTest.keyClick(tree._tree, Qt.Key.Key_Return)
+        QTest.keyClick(tree._tree, key)
         assert activated == [leaf._nav_item]
     finally:
         _close(tree, qapp)
@@ -481,6 +485,7 @@ def test_navigation_double_click_activates_leaf_once(qapp):
         )
         activated = []
         tree.itemClicked.connect(activated.append)
+        tree._tree.itemClicked.emit(leaf, 0)
         tree._tree.itemDoubleClicked.emit(leaf, 0)
         tree._tree.itemActivated.emit(leaf, 0)
         assert activated == [leaf._nav_item]
