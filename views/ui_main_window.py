@@ -2259,6 +2259,7 @@ class MainWindow(QMainWindow):
                     action.setEnabled(False)
             return False
         self._agent_bridge = bridge
+        self._update_ui_state()
         return True
 
     def _agent_project_provider(self) -> tuple[Any, dict[str, Any]]:
@@ -2384,7 +2385,7 @@ class MainWindow(QMainWindow):
                 if result.get("status") == "rolled_back":
                     QMessageBox.information(self, _("Patch Rolled Back"), preview["patch_id"])
                 elif result.get("status") != "rejected":
-                    QMessageBox.critical(self, _("Patch Apply Failed"), _(self._agent_result_message(result)))
+                    QMessageBox.critical(self, _("Patch Rollback Failed"), _(self._agent_result_message(result)))
                 return
 
             from views.agent_dialogs import AgentPatchPreviewDialog
@@ -2714,10 +2715,12 @@ class MainWindow(QMainWindow):
         self._preview_agent_action = QAction(_("Preview Agent Patch..."), self)
         self._preview_agent_action.triggered.connect(self._preview_agent_patch)
         file_menu.addAction(self._preview_agent_action)
+        self._register_data_action(self._preview_agent_action)
 
         self._rollback_agent_action = QAction(_("Rollback Agent Patch..."), self)
         self._rollback_agent_action.triggered.connect(self._rollback_agent_patch)
         file_menu.addAction(self._rollback_agent_action)
+        self._register_data_action(self._rollback_agent_action)
 
         file_menu.addSeparator()
 

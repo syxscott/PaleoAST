@@ -27,6 +27,7 @@ TRANSLATIONS = {
     "Agent Project Error": "Agent Project Error",
     "Agent Bridge is unavailable.": "Agent Bridge is unavailable.",
     "Patch Apply Failed": "Patch Apply Failed",
+    "Patch Rollback Failed": "Patch Rollback Failed",
     "JSON Files (*.json)": "JSON Files (*.json)",
     "No project is bound to the GUI Bridge": "No project is bound to the GUI Bridge",
     "Selected JSON must resolve to the bound project's patches/<patch_id>.json file.": "Selected JSON must resolve to the bound project's patches/<patch_id>.json file.",

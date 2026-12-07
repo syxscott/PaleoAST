@@ -27,6 +27,7 @@ TRANSLATIONS = {
     "Agent Project Error": "Agent 项目错误",
     "Agent Bridge is unavailable.": "Agent Bridge 不可用。",
     "Patch Apply Failed": "补丁应用失败",
+    "Patch Rollback Failed": "补丁回滚失败",
     "JSON Files (*.json)": "JSON 文件 (*.json)",
     "No project is bound to the GUI Bridge": "尚未向 GUI Bridge 绑定项目。",
     "Selected JSON must resolve to the bound project's patches/<patch_id>.json file.": "所选 JSON 必须解析到当前绑定项目的 patches/<patch_id>.json 文件。",

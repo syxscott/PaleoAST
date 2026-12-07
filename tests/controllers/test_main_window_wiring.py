@@ -1139,6 +1139,62 @@ def test_agent_bridge_listen_failure_disables_actions(main_window, monkeypatch, 
     assert "bridge_listen_failed" in caplog.text
 
 
+def test_agent_actions_enabled_after_successful_bridge_start(qapp, tmp_path, monkeypatch):
+    from PyQt6.QtCore import QObject, pyqtSignal
+
+    from models.data_matrix import DataMatrix
+    from models.state_manager import StateManager
+    from views import agent_bridge
+    from views import ui_main_window as mw
+
+    class FakeBridge(QObject):
+        approval_requested = pyqtSignal(str, dict)
+        project_updated = pyqtSignal(object, dict)
+
+        def __init__(self, project_provider, parent=None):
+            super().__init__(parent)
+            self.started = False
+            self.closed = False
+
+        def start(self):
+            self.started = True
+            return {}
+
+        def close(self):
+            self.closed = True
+
+    _ensure_qsettings_isolated(tmp_path)
+    StateManager.reset_instance()
+    state = StateManager.get_instance()
+    state.set_data_matrix(DataMatrix([[1.0]], col_labels=["x"]), mark_modified=False)
+    monkeypatch.setattr(agent_bridge, "AgentBridgeServer", FakeBridge)
+
+    window = mw.MainWindow()
+    try:
+        assert window._agent_bridge is not None
+        assert window._agent_bridge.started is True
+        actions = (
+            window._export_agent_action,
+            window._preview_agent_action,
+            window._rollback_agent_action,
+        )
+        assert all(action.isEnabled() for action in actions)
+
+        state.set_data_matrix(DataMatrix([[2.0]], col_labels=["x"]), mark_modified=False)
+        window._update_ui_state()
+        assert all(action.isEnabled() for action in actions)
+
+        state.clear()
+        window._update_ui_state()
+        assert not any(action.isEnabled() for action in actions)
+    finally:
+        state.mark_saved()
+        window.close()
+        window.deleteLater()
+        qapp.processEvents()
+        StateManager.reset_instance()
+
+
 def test_agent_actions_remain_disabled_after_data_change(main_window):
     from models.data_matrix import DataMatrix
 
@@ -1339,6 +1395,30 @@ def test_agent_rollback_requires_approval(main_window, monkeypatch, answer, appr
 
     assert question.call_args.args[4] == QMessageBox.StandardButton.No
     bridge.complete_approval.assert_called_once_with("approval-1", approved)
+
+
+def test_agent_rollback_failure_uses_rollback_error_title(main_window, monkeypatch):
+    from PyQt6.QtWidgets import QMessageBox
+
+    from config.i18n import _
+    from config.i18n.translations_en import TRANSLATIONS as EN
+    from config.i18n.translations_zh import TRANSLATIONS as ZH
+
+    monkeypatch.setattr(QMessageBox, "question", MagicMock(return_value=QMessageBox.StandardButton.Yes))
+    critical = MagicMock()
+    monkeypatch.setattr(QMessageBox, "critical", critical)
+    bridge = MagicMock()
+    bridge.complete_approval.return_value = {"status": "failed", "error": {"message": "rollback failed"}}
+    main_window._agent_bridge = bridge
+
+    main_window._on_agent_approval_requested(
+        "approval-1",
+        {"patch_id": "agent_001", "action": "rollback"},
+    )
+
+    assert critical.call_args.args[1] == _("Patch Rollback Failed")
+    assert "Patch Rollback Failed" in EN
+    assert "Patch Rollback Failed" in ZH
 
 
 def test_agent_project_update_logs_unexpected_exception(main_window, monkeypatch, caplog):
