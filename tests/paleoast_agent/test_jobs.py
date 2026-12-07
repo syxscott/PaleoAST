@@ -19,7 +19,14 @@ from paleoast_agent.errors import AgentError
 from paleoast_agent.jobs import JobManager
 from paleoast_agent.project import ProjectStore
 from paleoast_agent.snapshots import SnapshotService
-from tests.paleoast_agent.job_worker_fixture import fail_worker, marker_sleep_worker, return_worker, sleep_worker
+from tests.paleoast_agent.job_worker_fixture import (
+    fail_worker,
+    final_result_then_sleep_worker,
+    marker_sleep_worker,
+    return_worker,
+    sleep_worker,
+    snapshot_marker_sleep_worker,
+)
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 pytestmark = pytest.mark.filterwarnings("error::ResourceWarning")
@@ -73,6 +80,26 @@ def wait_for_file(path: Path, timeout: float = 10.0) -> None:
             return
         time.sleep(0.02)
     raise AssertionError(f"worker did not create {path}")
+
+
+def wait_for_pending_result(jobs: JobManager, job_id: str, timeout: float = 10.0) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        with jobs._lock:
+            pending = jobs._jobs[job_id].pending_result
+        if pending is not None:
+            return pending
+        time.sleep(0.01)
+    raise AssertionError(f"job did not publish a final result: {jobs.status(job_id)}")
+
+
+def submit_snapshot_worker(jobs: JobManager, snapshot_id: str, marker: Path, seconds: float = 30.0) -> str:
+    return jobs._submit(
+        snapshot_marker_sleep_worker,
+        (str(marker), seconds),
+        None,
+        working_snapshot_id=snapshot_id,
+    )
 
 
 def child_pids() -> set[int]:
@@ -152,6 +179,79 @@ def test_progress_is_visible_and_quick_result_is_not_lost(tmp_path: Path) -> Non
             assert status["result"] == {"value": index}
             assert status["progress"] == 1.0
             assert status["message"] == "callable_finished"
+
+
+@pytest.mark.parametrize(
+    ("final_result", "expected_status"),
+    [
+        ({"status": "succeeded", "result": {"value": 7}}, "succeeded"),
+        (
+            {
+                "status": "failed",
+                "error": {
+                    "code": "worker_reported_failure",
+                    "message": "worker failed",
+                    "details": {},
+                    "retryable": False,
+                    "traceback": None,
+                },
+            },
+            "failed",
+        ),
+    ],
+)
+def test_final_result_survives_cancel_race(tmp_path: Path, final_result: dict[str, Any], expected_status: str) -> None:
+    previous = child_pids()
+    with job_manager(tmp_path) as jobs:
+        job_id = jobs._submit(final_result_then_sleep_worker, (final_result, 30.0), None)
+        wait_for_pending_result(jobs, job_id)
+
+        jobs.cancel(job_id)
+        status = wait_for(jobs, job_id, {"succeeded", "failed", "cancelled"})
+
+        assert status["status"] == expected_status
+        if expected_status == "succeeded":
+            assert status["result"] == {"value": 7}
+            assert status["error"] is None
+        else:
+            assert status["error"]["code"] == "worker_reported_failure"
+        assert_no_new_children(previous)
+
+
+def test_final_result_survives_close_race(tmp_path: Path) -> None:
+    previous = child_pids()
+    with job_manager(tmp_path) as jobs:
+        job_id = jobs._submit(
+            final_result_then_sleep_worker,
+            ({"status": "succeeded", "result": {"value": 8}}, 30.0),
+            None,
+        )
+        wait_for_pending_result(jobs, job_id)
+
+        jobs.close()
+        status = jobs.status(job_id)
+
+        assert status["status"] == "succeeded"
+        assert status["result"] == {"value": 8}
+        assert status["error"] is None
+        assert_no_new_children(previous)
+
+
+def test_final_result_survives_timeout_race(tmp_path: Path) -> None:
+    previous = child_pids()
+    with job_manager(tmp_path) as jobs:
+        job_id = jobs._submit(
+            final_result_then_sleep_worker,
+            ({"status": "succeeded", "result": {"value": 9}}, 30.0),
+            2.0,
+        )
+        wait_for_pending_result(jobs, job_id)
+        status = wait_for(jobs, job_id, {"succeeded", "failed", "cancelled"})
+
+        assert status["status"] == "succeeded"
+        assert status["result"] == {"value": 9}
+        assert status["error"] is None
+        assert_no_new_children(previous)
 
 
 def test_callable_failure_is_not_success(tmp_path: Path) -> None:
@@ -305,6 +405,121 @@ def test_workflow_failure_preserves_completed_step_artifacts(tmp_path: Path) -> 
         succeeded = next(record for record in results if record["status"] == "succeeded")
         assert (work / "manifests" / f"{succeeded['run_id']}.json").is_file()
         assert list((work / "figures").glob(f"{succeeded['run_id']}_*.png"))
+
+
+def test_snapshot_busy_rejects_second_running_job(tmp_path: Path) -> None:
+    with job_manager(tmp_path) as jobs:
+        marker = tmp_path / "snapshot-running.started"
+        first_job = submit_snapshot_worker(jobs, "agent_001", marker)
+        wait_for_file(marker)
+
+        with pytest.raises(AgentError) as caught:
+            jobs.submit("agent_001", "pca", {"n_components": 1})
+
+        assert caught.value.code == "snapshot_busy"
+        jobs.cancel(first_job)
+        wait_for(jobs, first_job, {"cancelled"})
+
+
+def test_snapshot_busy_rejects_second_queued_job(tmp_path: Path) -> None:
+    with job_manager(tmp_path, max_workers=1) as jobs:
+        blocker = jobs.submit_callable(sleep_worker, 30)
+        wait_for(jobs, blocker, {"running"})
+        first_job = jobs.submit("agent_001", "pca", {"n_components": 1})
+        assert jobs.status(first_job)["status"] == "queued"
+
+        with pytest.raises(AgentError) as caught:
+            jobs.submit_workflow("agent_001", [{"analysis": "pca", "params": {"n_components": 1}}])
+
+        assert caught.value.code == "snapshot_busy"
+        jobs.cancel(first_job)
+        jobs.cancel(blocker)
+
+
+def test_snapshot_released_after_completion(tmp_path: Path) -> None:
+    with job_manager(tmp_path) as jobs:
+        first_job = jobs.submit("agent_001", "pca", {"n_components": 1})
+        wait_for(jobs, first_job, {"succeeded"})
+
+        second_job = jobs.submit("agent_001", "pca", {"n_components": 1})
+        status = wait_for(jobs, second_job, {"succeeded", "failed"})
+
+        assert status["status"] == "succeeded"
+
+
+def test_snapshot_released_after_failure(tmp_path: Path) -> None:
+    with job_manager(tmp_path) as jobs:
+        first_job = jobs.submit("agent_001", "not_an_analysis", {})
+        wait_for(jobs, first_job, {"failed"})
+
+        second_job = jobs.submit("agent_001", "pca", {"n_components": 1})
+        status = wait_for(jobs, second_job, {"succeeded", "failed"})
+
+        assert status["status"] == "succeeded"
+
+
+def test_snapshot_released_after_cancel(tmp_path: Path) -> None:
+    with job_manager(tmp_path, max_workers=1) as jobs:
+        blocker = jobs.submit_callable(sleep_worker, 30)
+        wait_for(jobs, blocker, {"running"})
+        first_job = jobs.submit("agent_001", "pca", {"n_components": 1})
+        jobs.cancel(first_job)
+        wait_for(jobs, first_job, {"cancelled"})
+        jobs.cancel(blocker)
+        wait_for(jobs, blocker, {"cancelled"})
+
+        second_job = jobs.submit("agent_001", "pca", {"n_components": 1})
+        status = wait_for(jobs, second_job, {"succeeded", "failed"})
+
+        assert status["status"] == "succeeded"
+
+
+def test_snapshot_released_after_start_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail_start(process: BaseProcess) -> None:
+        raise OSError("spawn unavailable")
+
+    with job_manager(tmp_path) as jobs:
+        with monkeypatch.context() as patch:
+            patch.setattr(BaseProcess, "start", fail_start)
+            first_job = jobs.submit("agent_001", "pca", {"n_components": 1})
+            wait_for(jobs, first_job, {"failed"})
+
+        second_job = jobs.submit("agent_001", "pca", {"n_components": 1})
+        status = wait_for(jobs, second_job, {"succeeded", "failed"})
+
+        assert status["status"] == "succeeded"
+
+
+def test_snapshot_released_after_close(tmp_path: Path) -> None:
+    with job_manager(tmp_path, max_workers=1) as jobs:
+        blocker = jobs.submit_callable(sleep_worker, 30)
+        wait_for(jobs, blocker, {"running"})
+        first_job = jobs.submit("agent_001", "pca", {"n_components": 1})
+
+        jobs.close()
+
+        assert jobs.status(blocker)["status"] == "cancelled"
+        assert jobs.status(first_job)["status"] == "cancelled"
+        assert jobs._active_snapshots == set()
+
+
+def test_different_snapshots_run_concurrently(tmp_path: Path) -> None:
+    with job_manager(tmp_path) as jobs:
+        SnapshotService(ProjectStore(jobs.project_root)).create_working_copy("base_001", "agent_002")
+        first_marker = tmp_path / "snapshot-one.started"
+        second_marker = tmp_path / "snapshot-two.started"
+        first_job = submit_snapshot_worker(jobs, "agent_001", first_marker)
+        second_job = submit_snapshot_worker(jobs, "agent_002", second_marker)
+
+        wait_for_file(first_marker)
+        wait_for_file(second_marker)
+        assert jobs.status(first_job)["status"] == "running"
+        assert jobs.status(second_job)["status"] == "running"
+
+        jobs.cancel(first_job)
+        jobs.cancel(second_job)
+        wait_for(jobs, first_job, {"cancelled"})
+        wait_for(jobs, second_job, {"cancelled"})
 
 
 @pytest.mark.parametrize("max_workers", [0, -1, 1.5, True])

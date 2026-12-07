@@ -117,6 +117,7 @@ class _Job:
     started_at: float | None = None
     finished_at: float | None = None
     timeout_s: float | None = None
+    working_snapshot_id: str | None = None
     future: Future | None = None
     process: Any = None
     output: Any = None
@@ -129,6 +130,8 @@ class _Job:
 
 
 class JobManager:
+    """Manage spawn-based jobs with snapshot exclusivity per manager instance."""
+
     def __init__(self, project_root: Path, max_workers: int = 2) -> None:
         if isinstance(max_workers, bool) or not isinstance(max_workers, int) or max_workers < 1:
             raise AgentError("invalid_max_workers", "max_workers must be an integer greater than or equal to 1")
@@ -136,6 +139,7 @@ class JobManager:
         self._context = mp.get_context("spawn")
         self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="paleoast-agent-job")
         self._jobs: dict[str, _Job] = {}
+        self._active_snapshots: set[str] = set()
         self._lock = threading.RLock()
         self._close_lock = threading.Lock()
         self._closed = False
@@ -153,6 +157,7 @@ class JobManager:
             _analysis_worker,
             (str(self.project_root), working_snapshot_id, analysis, params, seed),
             timeout_s,
+            working_snapshot_id=working_snapshot_id,
         )
 
     def submit_workflow(
@@ -166,6 +171,7 @@ class JobManager:
             _workflow_worker,
             (str(self.project_root), working_snapshot_id, steps, seed),
             timeout_s,
+            working_snapshot_id=working_snapshot_id,
         )
 
     def submit_callable(
@@ -192,19 +198,30 @@ class JobManager:
         return normalized
 
     def _submit(
-        self, process_target: Callable[..., None], process_args: tuple[Any, ...], timeout_s: float | None
+        self,
+        process_target: Callable[..., None],
+        process_args: tuple[Any, ...],
+        timeout_s: float | None,
+        *,
+        working_snapshot_id: str | None = None,
     ) -> str:
         timeout_s = self._validated_timeout(timeout_s)
         job_id = uuid.uuid4().hex
-        job = _Job(job_id=job_id, timeout_s=timeout_s)
+        job = _Job(job_id=job_id, timeout_s=timeout_s, working_snapshot_id=working_snapshot_id)
         with self._lock:
             if self._closed:
                 raise AgentError("job_manager_closed", "Job manager is closed")
+            if working_snapshot_id is not None and working_snapshot_id in self._active_snapshots:
+                raise AgentError("snapshot_busy", f"Snapshot already has an active job: {working_snapshot_id}")
             self._jobs[job_id] = job
+            if working_snapshot_id is not None:
+                self._active_snapshots.add(working_snapshot_id)
             try:
                 job.future = self._executor.submit(self._run, job, process_target, process_args)
             except Exception as exc:
                 self._jobs.pop(job_id, None)
+                if working_snapshot_id is not None:
+                    self._active_snapshots.discard(working_snapshot_id)
                 raise AgentError("job_submit_failed", str(exc)) from exc
         return job_id
 
@@ -238,6 +255,9 @@ class JobManager:
                 self._drain_progress(job)
             except Exception as exc:
                 cleanup_error = exc
+            if job.pending_result is not None and outcome is not None:
+                if outcome[0] == "cancelled" or (outcome[1] or {}).get("code") == "job_timeout":
+                    outcome = self._result_outcome(job.pending_result)
             try:
                 self._cleanup(job, process)
             except Exception as exc:
@@ -255,9 +275,17 @@ class JobManager:
     ) -> tuple[str, dict[str, Any] | None, dict[str, Any] | None]:
         while process.is_alive():
             self._drain_progress(job)
+            if job.pending_result is not None:
+                return self._result_outcome(job.pending_result)
             if job.cancel_event.is_set():
+                self._drain_progress(job)
+                if job.pending_result is not None:
+                    return self._result_outcome(job.pending_result)
                 return "cancelled", None, None
             if job.timeout_s is not None and time.monotonic() - job.started_at > job.timeout_s:
+                self._drain_progress(job)
+                if job.pending_result is not None:
+                    return self._result_outcome(job.pending_result)
                 return "failed", _job_error("job_timeout", "Job timed out", retryable=True), None
             job.cancel_event.wait(0.02)
         process.join(timeout=5)
@@ -270,6 +298,10 @@ class JobManager:
                 if job.cancel_event.is_set():
                     return "cancelled", None, None
                 return "failed", _job_error("job_no_result", "Worker exited without a result"), None
+        return self._result_outcome(result)
+
+    @staticmethod
+    def _result_outcome(result: dict[str, Any]) -> tuple[str, dict[str, Any] | None, dict[str, Any] | None]:
         if result.get("status") == "succeeded":
             return "succeeded", None, result
         return "failed", result.get("error") or _job_error("job_failed", "Worker failed"), result
@@ -338,6 +370,8 @@ class JobManager:
             job.result = result
             job.progress = 1.0
             job.finished_at = time.monotonic()
+            if job.working_snapshot_id is not None:
+                self._active_snapshots.discard(job.working_snapshot_id)
 
     def _status_unlocked(self, job: _Job) -> dict[str, Any]:
         return {
@@ -391,4 +425,5 @@ class JobManager:
                         self._finish(job, "cancelled")
             self._executor.shutdown(wait=True, cancel_futures=True)
             with self._lock:
+                self._active_snapshots.clear()
                 self._shutdown_complete = True
