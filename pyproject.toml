@@ -56,6 +56,9 @@ dev = [
     # collection with "unrecognized arguments: --hypothesis-show-statistics".
     "hypothesis>=6.168.5",
 ]
+agent = [
+    "mcp>=1.26,<2",
+]
 # The R bridge is its own extra, NOT part of `dev`, on purpose.
 #
 # Installing rpy2 needs a working R toolchain (libR headers from r-base-dev).
@@ -98,6 +101,7 @@ paleoast = "main:main"
 # run is not sitting behind a window that can be closed by accident.
 paleoast-run = "utils.script_cli:main"
 paleoast-agent = "paleoast_agent.cli:main"
+paleoast-agent-mcp = "paleoast_agent.mcp:main"
 
 [tool.setuptools]
 # ``main.py`` and ``plot_export.py`` are top-level modules, not packages.
