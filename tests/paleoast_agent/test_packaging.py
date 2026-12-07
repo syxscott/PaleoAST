@@ -18,3 +18,14 @@ def test_agent_is_in_quality_tool_source_lists():
 
     assert "paleoast_agent" in payload["tool"]["coverage"]["run"]["source"]
     assert "paleoast_agent" in payload["tool"]["ruff"]["lint"]["isort"]["known-first-party"]
+
+
+def test_ci_separates_required_mcp_gate_from_matrix():
+    workflow = Path(".github/workflows/ci.yml").read_text(encoding="utf-8")
+    agent_job = workflow.split("  agent:", 1)[1].split("  # Unit & Property Tests", 1)[0]
+    matrix_job = workflow.split("  test:", 1)[1]
+
+    assert 'pip install -e ".[dev,full,agent]"' in agent_job
+    assert "pytest tests/paleoast_agent/ -p no:cacheprovider --tb=short" in agent_job
+    assert "--ignore=tests/paleoast_agent/test_mcp.py" not in agent_job
+    assert matrix_job.count("--ignore=tests/paleoast_agent/test_mcp.py") == 2

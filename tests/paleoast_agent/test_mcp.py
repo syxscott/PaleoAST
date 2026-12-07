@@ -74,7 +74,24 @@ def sdk_available() -> None:
     try:
         import mcp.server.fastmcp  # noqa: F401
     except ImportError as exc:
-        pytest.skip(f"MCP SDK is not importable in this environment: {exc}")
+        raise RuntimeError(
+            "MCP SDK is required for Agent tests; install the 'agent' extra "
+            f"(paleoast[agent]) before running this file: {exc}"
+        ) from exc
+
+
+def test_sdk_available_fails_instead_of_skipping(monkeypatch) -> None:
+    original_import = builtins.__import__
+
+    def import_without_mcp(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "mcp.server.fastmcp":
+            raise ImportError("blocked MCP SDK")
+        return original_import(name, globals, locals, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", import_without_mcp)
+    with pytest.raises(RuntimeError, match="MCP SDK is required") as caught:
+        sdk_available.__wrapped__()
+    assert isinstance(caught.value.__cause__, ImportError)
 
 
 @pytest.fixture

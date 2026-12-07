@@ -135,6 +135,7 @@ jobs:
           pip install -e ".[dev,full]"
           pip install hypothesis  # property-based testing
 
+      # MCP has a hard SDK requirement and is gated only by the dedicated agent job.
       - name: Run tests (Linux/macOS)
         if: runner.os != 'Windows'
         env:
@@ -142,12 +143,12 @@ jobs:
           # 即抛 libEGL.so.1 ImportError (tests/*controller、views 全挂)
           QT_QPA_PLATFORM: ${{ runner.os == 'Linux' && 'offscreen' || 'cocoa' }}
         run: |
-          pytest tests/ tests_morpho3d_macroevolution/             -m "not cross_validation"             --tb=short --cov --cov-report=xml
+          pytest tests/ tests_morpho3d_macroevolution/ --ignore=tests/paleoast_agent/test_mcp.py -m "not cross_validation"             --tb=short --cov --cov-report=xml
 
       - name: Run tests (Windows)
         if: runner.os == 'Windows'
         run: |
-          pytest tests/ tests_morpho3d_macroevolution/             -m "not cross_validation"             --tb=short --cov --cov-report=xml
+          pytest tests/ tests_morpho3d_macroevolution/ --ignore=tests/paleoast_agent/test_mcp.py -m "not cross_validation"             --tb=short --cov --cov-report=xml
 
       - name: Upload coverage
         if: matrix.python-version == '3.12' && matrix.os == 'ubuntu-latest'
