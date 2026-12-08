@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
+import os
 import shutil
 import subprocess
 import sys
@@ -137,6 +139,50 @@ def test_patch_apply_rejects_hand_built_audit_overwrite(tmp_path: Path) -> None:
     assert not (root / "audit.jsonl").exists()
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows filesystem aliases are platform-specific")
+@pytest.mark.parametrize("relative", ["audit.jsonl.", "audit.jsonl ", "AUDIT.JSONL."])
+def test_patch_validate_rejects_windows_protected_file_aliases(tmp_path: Path, relative: str) -> None:
+    root = make_snapshots(tmp_path)
+    work = root / "snapshots" / "agent_001"
+    patch = PatchService.create(root, "base_001", "agent_001", "agent_001")
+    source = work / relative
+    source.write_text("ATTACKER", encoding="utf-8")
+    assert source.samefile(work / "audit.jsonl")
+    patch["changes"].append({"op": "add", "path": relative, "sha256": hashlib.sha256(source.read_bytes()).hexdigest()})
+    ProjectStore.write_json(root / "patches" / "agent_001.json", patch)
+
+    with pytest.raises(AgentError) as caught:
+        PatchService.validate(root, "agent_001")
+
+    assert caught.value.code == "invalid_patch"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows filesystem aliases are platform-specific")
+def test_patch_apply_rejects_windows_audit_alias_without_overwriting(tmp_path: Path) -> None:
+    root = make_snapshots(tmp_path)
+    work = root / "snapshots" / "agent_001"
+    patch = PatchService.create(root, "base_001", "agent_001", "agent_001")
+    source = work / "audit.jsonl."
+    source.write_text("ATTACKER-AUDIT\n", encoding="utf-8")
+    assert source.samefile(work / "audit.jsonl")
+    patch["changes"].append(
+        {
+            "op": "add",
+            "path": "audit.jsonl.",
+            "sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+        }
+    )
+    ProjectStore.write_json(root / "patches" / "agent_001.json", patch)
+    audit_path = root / "audit.jsonl"
+    audit_path.write_text("ORIGINAL-AUDIT\n", encoding="utf-8")
+
+    with pytest.raises(AgentError) as caught:
+        PatchService.apply(root, "agent_001", "approval_001")
+
+    assert caught.value.code == "invalid_patch"
+    assert audit_path.read_text(encoding="utf-8") == "ORIGINAL-AUDIT\n"
+
+
 def test_apply_rejects_content_changed_after_validation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     root = make_snapshots(tmp_path)
     work = root / "snapshots" / "agent_001"
@@ -201,9 +247,13 @@ def test_snapshot_jobs_are_case_insensitive_within_one_manager(tmp_path: Path) -
     try:
         first_job = submit_snapshot_worker(jobs, "agent_001", tmp_path / "first.started")
         assert first_job
-        with pytest.raises(AgentError) as caught:
-            submit_snapshot_worker(jobs, "AGENT_001", tmp_path / "second.started")
-        assert caught.value.code == "snapshot_busy"
+        if os.name == "nt":
+            with pytest.raises(AgentError) as caught:
+                submit_snapshot_worker(jobs, "AGENT_001", tmp_path / "second.started")
+            assert caught.value.code == "snapshot_busy"
+        else:
+            second_job = submit_snapshot_worker(jobs, "AGENT_001", tmp_path / "second.started")
+            assert second_job
     finally:
         jobs.close()
 
@@ -243,7 +293,7 @@ time.sleep(30)
                     snapshot_marker_sleep_worker,
                     (str(tmp_path / "parent.started"), "30"),
                     None,
-                    working_snapshot_id="AGENT_001",
+                    working_snapshot_id="agent_001",
                 )
             assert caught.value.code == "snapshot_busy"
         finally:
@@ -280,19 +330,45 @@ def test_artifact_failure_leaves_failed_run_and_history(tmp_path: Path, monkeypa
 
 
 def test_audit_failure_does_not_turn_created_snapshot_into_failure(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     root = make_project(tmp_path)
+    records: list[logging.LogRecord] = []
 
-    def fail_audit(*args, **kwargs):
-        raise OSError("audit disk full")
+    class Capture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record)
 
-    monkeypatch.setattr(AuditLog, "record", fail_audit)
-    result = audited_call(root, "snapshot_create", "cli", SnapshotService(ProjectStore(root)).create, "base_001")
+    logger = logging.getLogger("paleoast_agent.audit")
+    previous_level = logger.level
+    handler = Capture(level=logging.WARNING)
+    logger.addHandler(handler)
+    logger.setLevel(logging.WARNING)
+    try:
 
-    assert result["snapshot_id"] == "base_001"
-    assert (root / "snapshots" / "base_001").is_dir()
-    assert "audit" in caplog.text.lower()
+        def fail_audit(*args, **kwargs):
+            raise OSError("audit disk full")
+
+        monkeypatch.setattr(AuditLog, "record", fail_audit)
+        result = audited_call(
+            root,
+            "snapshot_create",
+            "cli",
+            SnapshotService(ProjectStore(root)).create,
+            "base_001",
+        )
+
+        assert result["snapshot_id"] == "base_001"
+        assert (root / "snapshots" / "base_001").is_dir()
+        assert any(
+            record.levelno == logging.WARNING
+            and "Audit write failed for snapshot_create (succeeded): OSError" in record.getMessage()
+            for record in records
+        )
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(previous_level)
+        handler.close()
 
 
 @pytest.mark.parametrize(

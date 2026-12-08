@@ -54,9 +54,9 @@ class PatchService:
         working_files = {path.relative_to(working).as_posix(): path for path in working.rglob("*") if path.is_file()}
         changes: list[dict[str, Any]] = []
         for relative in sorted(set(base_files) | set(working_files)):
-            relative_path = safe_relative_path(relative)
-            if is_protected_project_path(relative_path):
+            if is_protected_project_path(relative):
                 continue
+            safe_relative_path(relative)
             if relative not in working_files:
                 changes.append({"op": "delete", "path": relative, "sha256": hash_file(base_files[relative])})
             elif relative not in base_files:
@@ -179,9 +179,9 @@ class PatchService:
                 key=lambda change: change["path"],
             )
             for change in ordered_changes:
-                relative = safe_relative_path(change["path"])
-                if is_protected_project_path(relative):
+                if is_protected_project_path(change["path"]):
                     raise AgentError("invalid_patch", "Patch cannot modify root infrastructure paths")
+                relative = safe_relative_path(change["path"])
                 destination = PatchService._transaction_destination(staging, relative)
                 if change["op"] == "delete":
                     PatchService._remove_path(destination)
@@ -442,9 +442,9 @@ class PatchService:
                 raise AgentError("invalid_patch", "Each patch change must include op, path, and sha256")
             if not isinstance(change["op"], str) or change["op"] not in _ALLOWED_OPS:
                 raise AgentError("invalid_patch", "Patch change operation is not supported")
-            relative = safe_relative_path(change["path"])
-            if is_protected_project_path(relative):
+            if is_protected_project_path(change["path"]):
                 raise AgentError("invalid_patch", "Patch cannot modify root infrastructure paths")
+            relative = safe_relative_path(change["path"])
             path_key = normalized_path_key(relative.as_posix())
             for existing_key, existing_op in seen_paths:
                 if path_key == existing_key:

@@ -9,7 +9,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from .errors import AgentError
 
 
-def safe_relative_path(value: str) -> Path:
+def safe_relative_path(value: str, *, allow_windows_aliases: bool = False) -> Path:
     if not isinstance(value, str):
         raise AgentError("path_escape", "Path must be a safe project-relative path")
     posix = PurePosixPath(value)
@@ -23,6 +23,7 @@ def safe_relative_path(value: str) -> Path:
         or ".." in posix.parts
         or "\\" in value
         or chr(0) in value
+        or (os.name == "nt" and not allow_windows_aliases and any(part.endswith((" ", ".")) for part in posix.parts))
         or any(
             ":" in part or PureWindowsPath(part).is_absolute() or PureWindowsPath(part).drive for part in posix.parts
         )
@@ -96,12 +97,16 @@ def ensure_tree_within_root(root: Path) -> None:
 
 def normalized_path_key(value: str | Path) -> str:
     text = value.as_posix() if isinstance(value, Path) else str(value)
-    return os.path.normcase(text).casefold()
+    if os.name != "nt":
+        return text
+    windows_text = text.replace("\\", "/")
+    canonical = "/".join(part.rstrip(" .") for part in windows_text.split("/"))
+    return os.path.normcase(canonical)
 
 
 def is_protected_project_path(value: str | Path) -> bool:
     text = value.as_posix() if isinstance(value, Path) else value
-    relative = safe_relative_path(text)
+    relative = safe_relative_path(text, allow_windows_aliases=True)
     first = normalized_path_key(relative.parts[0])
     return first in {"audit.jsonl", "agent-bridge.json", "snapshots", "patches", ".paleoast"}
 

@@ -328,6 +328,7 @@ class AgentBridgeServer(QObject):
         try:
             SnapshotService(store).create("before_agent_001")
             AuditLog(root).record("project_export", "gui", "succeeded", {"project_root": str(root)})
+            project_hash = store.hash()
             self.bind_project(root, expected_gui_state_hash=gui_state_hash)
         except BaseException:
             store._cleanup_failed_create(
@@ -337,7 +338,7 @@ class AgentBridgeServer(QObject):
             raise
         self._gui_state_hash = gui_state_hash
         self._exported_gui_state_hash = gui_state_hash
-        return {"project_root": str(root), "snapshot_id": "before_agent_001", "hash": store.hash()}
+        return {"project_root": str(root), "snapshot_id": "before_agent_001", "hash": project_hash}
 
     def _require_current_gui_state(self) -> str | None:
         current_hash = self._sync_gui_state()

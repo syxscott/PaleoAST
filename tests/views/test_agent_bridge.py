@@ -581,6 +581,39 @@ def test_failed_export_binding_cleans_up_new_project(app, tmp_path, monkeypatch)
         bridge.close()
 
 
+def test_failed_export_hash_preserves_binding_and_allows_retry(app, tmp_path, monkeypatch):
+    root, matrix = _patch_project(tmp_path)
+    second_root = tmp_path / "second"
+    bridge = AgentBridgeServer(lambda: (matrix, {}))
+    bridge.start()
+    try:
+        bridge.bind_project(root)
+        response = _request(bridge, "request_apply_patch", {"patch_id": "agent_001"})
+        approval_id = response["result"]["approval_id"]
+        original_hash = ProjectStore.hash
+
+        def fail_hash(store):
+            if store.root == second_root:
+                raise OSError("hash failed")
+            return original_hash(store)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(ProjectStore, "hash", fail_hash)
+            with pytest.raises(OSError, match="hash failed"):
+                bridge.export_project(second_root)
+
+        assert bridge._project_root == root
+        assert (root / "agent-bridge.json").exists()
+        assert not second_root.exists()
+        assert bridge._approval_status(approval_id)["status"] == "pending"
+
+        exported = bridge.export_project(second_root)
+        assert exported["snapshot_id"] == "before_agent_001"
+        assert (second_root / "project.json").is_file()
+    finally:
+        bridge.close()
+
+
 def test_gui_restores_original_cache_keys_after_apply(app, tmp_path):
     root = tmp_path / "demo"
     matrix = DataMatrix([[1.0], [2.0]], col_labels=["x"])
