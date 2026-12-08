@@ -7,8 +7,9 @@ import os
 from collections.abc import Iterator
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import contextmanager
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from threading import Barrier, Event
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -32,6 +33,34 @@ def read_payload(path: Path) -> Any:
 
 def add_in_process(path: str, project_id: str, root: str) -> dict[str, Any]:
     return ProjectRegistry(Path(path)).add(project_id, Path(root))
+
+
+def test_acquire_posix_parent_opens_one_component_per_descriptor(monkeypatch: pytest.MonkeyPatch) -> None:
+    components = [
+        (PurePosixPath("/tmp"), SimpleNamespace(st_mode=registry_module.stat.S_IFDIR, st_dev=1, st_ino=10)),
+        (PurePosixPath("/tmp/paleoast"), SimpleNamespace(st_mode=registry_module.stat.S_IFDIR, st_dev=1, st_ino=10)),
+    ]
+    opened: list[tuple[str, int | None]] = []
+
+    def fake_open(path: Path, flags: int, *, dir_fd: int | None = None) -> int:
+        opened.append((str(path), dir_fd))
+        return len(opened)
+
+    def fake_fstat(descriptor: int) -> Any:
+        return components[0][1]
+
+    monkeypatch.setattr(registry_module, "Path", PurePosixPath)
+    monkeypatch.setattr(registry_module.os, "open", fake_open)
+    monkeypatch.setattr(registry_module.os, "fstat", fake_fstat)
+    descriptors: list[int] = []
+
+    result = registry_module._acquire_posix_parent(
+        PurePosixPath("/tmp/paleoast/registry.json"), components, descriptors
+    )
+
+    assert result == 3
+    assert opened == [("/", None), ("tmp", 1), ("paleoast", 2)]
+    assert descriptors == [1, 2, 3]
 
 
 def test_add_persists_canonical_record_and_resolves(tmp_path: Path) -> None:

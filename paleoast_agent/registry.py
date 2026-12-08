@@ -346,9 +346,8 @@ def _acquire_posix_parent(path: Path, components: list[tuple[Path, os.stat_resul
     descriptors.append(root_descriptor)
     current_descriptor = root_descriptor
     for component, expected in components:
-        relative = component.relative_to(anchor)
         try:
-            descriptor = os.open(relative, flags, dir_fd=current_descriptor)
+            descriptor = os.open(component.name, flags, dir_fd=current_descriptor)
         except OSError as exc:
             if exc.errno == errno.ELOOP:
                 raise AgentError("path_escape", "Registry parent must not contain symbolic links") from exc
