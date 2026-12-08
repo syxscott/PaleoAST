@@ -842,8 +842,7 @@ def test_windows_read_retries_identity_change_between_open_and_lstat(
     assert identity_changed
 
 
-@pytest.mark.skipif(os.name != "nt", reason="Windows lock handles only occur on Windows")
-def test_windows_lock_uses_python_identity_for_opened_handle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def _patch_windows_information_with_foreign_identity(monkeypatch: pytest.MonkeyPatch) -> None:
     import ctypes
 
     class FileTime(ctypes.Structure):
@@ -863,8 +862,6 @@ def test_windows_lock_uses_python_identity_for_opened_handle(tmp_path: Path, mon
             ("nFileIndexLow", ctypes.c_uint32),
         ]
 
-    lock_path = tmp_path / ".registry.json.lock"
-    lock_path.write_bytes(b"")
     real_kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     real_get_information = real_kernel32.GetFileInformationByHandle
     real_get_information.argtypes = [ctypes.c_void_p, ctypes.POINTER(FileInformation)]
@@ -884,11 +881,27 @@ def test_windows_lock_uses_python_identity_for_opened_handle(tmp_path: Path, mon
     )
     monkeypatch.setattr(ctypes, "WinDLL", lambda *args, **kwargs: proxy_kernel32)
 
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows lock handles only occur on Windows")
+def test_windows_lock_uses_python_identity_for_opened_handle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    lock_path = tmp_path / ".registry.json.lock"
+    lock_path.write_bytes(b"")
+    _patch_windows_information_with_foreign_identity(monkeypatch)
+
     descriptor = registry_module._open_windows_lock_file(lock_path)
     try:
         assert os.fstat(descriptor).st_size == 0
     finally:
         os.close(descriptor)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows registry reads only occur on Windows")
+def test_windows_read_uses_python_identity_for_opened_handle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    registry_path = tmp_path / "registry.json"
+    registry_path.write_text('{"ok": true}', encoding="utf-8")
+    _patch_windows_information_with_foreign_identity(monkeypatch)
+
+    assert registry_module._read_windows_registry_file(registry_path) == '{"ok": true}'
 
 
 def test_windows_lock_symlink_is_rejected_without_touching_target(tmp_path: Path) -> None:

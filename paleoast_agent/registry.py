@@ -206,6 +206,7 @@ def _read_windows_registry_file(path: Path) -> str:
     kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
     kernel32.CloseHandle.restype = ctypes.c_int
     invalid_handle = ctypes.c_void_p(-1).value
+    descriptor: int | None = None
     for _ in range(_REGISTRY_IO_ATTEMPTS):
         handle = kernel32.CreateFileW(
             str(path),
@@ -219,14 +220,14 @@ def _read_windows_registry_file(path: Path) -> str:
         if handle == invalid_handle:
             raise ctypes.WinError(ctypes.get_last_error())
         owns_handle = True
+        completed = False
         try:
             information = FileInformation()
             if not kernel32.GetFileInformationByHandle(handle, ctypes.byref(information)):
                 raise ctypes.WinError(ctypes.get_last_error())
-            handle_identity = (
-                information.dwVolumeSerialNumber,
-                (information.nFileIndexHigh << 32) | information.nFileIndexLow,
-            )
+            descriptor = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+            owns_handle = False
+            opened_stat = os.fstat(descriptor)
             try:
                 actual = path.lstat()
             except FileNotFoundError:
@@ -237,24 +238,32 @@ def _read_windows_registry_file(path: Path) -> str:
                 information.dwFileAttributes & 0x400
                 or information.dwFileAttributes & 0x10
                 or _is_reparse_point(actual)
+                or not stat.S_ISREG(opened_stat.st_mode)
                 or not stat.S_ISREG(actual.st_mode)
             ):
                 raise AgentError("path_escape", "Registry path must be a stable regular file")
-            if handle_identity != _identity(actual):
+            if _identity(opened_stat) != _identity(actual):
                 continue
-            descriptor = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
-            owns_handle = False
+            completed = True
         finally:
             if owns_handle:
                 kernel32.CloseHandle(handle)
-        try:
-            stream = os.fdopen(descriptor, "r", encoding="utf-8")
-        except BaseException:
-            os.close(descriptor)
-            raise
-        with stream:
-            return stream.read()
-    raise AgentError("registry_io_error", "Registry changed repeatedly while it was being read")
+            if descriptor is not None and not completed:
+                os.close(descriptor)
+                descriptor = None
+        if completed:
+            break
+    else:
+        raise AgentError("registry_io_error", "Registry changed repeatedly while it was being read")
+    if descriptor is None:
+        raise AgentError("registry_io_error", "Registry changed repeatedly while it was being read")
+    try:
+        stream = os.fdopen(descriptor, "r", encoding="utf-8")
+    except BaseException:
+        os.close(descriptor)
+        raise
+    with stream:
+        return stream.read()
 
 
 def _open_windows_lock_file(path: Path) -> int:
