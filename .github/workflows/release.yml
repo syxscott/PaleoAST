@@ -218,7 +218,7 @@ jobs:
   publish-pypi:
     name: Publish to PyPI with OIDC
     needs: [validate, build-windows]
-    if: startsWith(github.ref, "refs/tags/v")
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     environment:
       name: pypi
@@ -236,7 +236,7 @@ jobs:
   create-release:
     name: Create GitHub Release
     needs: [validate, publish-pypi, build-windows]
-    if: startsWith(github.ref, "refs/tags/v")
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write

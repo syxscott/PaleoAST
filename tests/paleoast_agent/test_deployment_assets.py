@@ -273,6 +273,14 @@ def test_create_release_waits_for_pypi_and_windows_artifacts() -> None:
     assert {"validate", "publish-pypi", "build-windows"} <= set(create["needs"])
 
 
+def test_release_tag_conditions_use_valid_github_expression_quotes() -> None:
+    workflow = _workflow(".github/workflows/release.yml")
+
+    for job_name in ("publish-pypi", "create-release"):
+        condition = _job(workflow, job_name)["if"]
+        assert condition == "startsWith(github.ref, 'refs/tags/v')"
+
+
 @pytest.mark.parametrize(
     ("relative", "job_name", "assertion", "install", "pytest_command"),
     [
