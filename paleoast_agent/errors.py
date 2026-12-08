@@ -19,6 +19,9 @@ class AgentError(Exception):
         self.retryable = retryable
         self.traceback = traceback
 
+    def __reduce__(self) -> tuple[type[AgentError], tuple[str, str, dict[str, Any], bool, str | None]]:
+        return type(self), (self.code, self.message, self.details, self.retryable, self.traceback)
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "code": self.code,

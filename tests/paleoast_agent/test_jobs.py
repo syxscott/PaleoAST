@@ -610,7 +610,7 @@ def test_timeout_preserves_written_log_and_leaves_no_child(tmp_path: Path) -> No
     previous = child_pids()
     log_path = tmp_path / "timeout.log"
     with job_manager(tmp_path) as jobs:
-        job_id = jobs.submit_callable(marker_sleep_worker, str(log_path), 30, timeout_s=2.0)
+        job_id = jobs.submit_callable(marker_sleep_worker, str(log_path), 30, timeout_s=10.0)
         wait_for_file(log_path)
         status = wait_for(jobs, job_id, {"failed", "cancelled"})
 
