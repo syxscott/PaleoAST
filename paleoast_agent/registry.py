@@ -312,14 +312,15 @@ def _open_windows_lock_file(path: Path) -> int:
         if _is_reparse_point(actual):
             raise AgentError("path_escape", "Registry lock must not be a symlink, junction, or reparse point")
         raise ctypes.WinError(error)
+    owns_handle = True
+    descriptor: int | None = None
     try:
         information = FileInformation()
         if not kernel32.GetFileInformationByHandle(handle, ctypes.byref(information)):
             raise ctypes.WinError(ctypes.get_last_error())
-        handle_identity = (
-            information.dwVolumeSerialNumber,
-            (information.nFileIndexHigh << 32) | information.nFileIndexLow,
-        )
+        descriptor = msvcrt.open_osfhandle(handle, os.O_RDWR | os.O_BINARY)
+        owns_handle = False
+        opened_stat = os.fstat(descriptor)
         try:
             actual = path.lstat()
         except OSError as exc:
@@ -328,13 +329,17 @@ def _open_windows_lock_file(path: Path) -> int:
             information.dwFileAttributes & 0x400
             or information.dwFileAttributes & 0x10
             or _is_reparse_point(actual)
+            or not stat.S_ISREG(opened_stat.st_mode)
             or not stat.S_ISREG(actual.st_mode)
-            or handle_identity != _identity(actual)
+            or _identity(opened_stat) != _identity(actual)
         ):
             raise AgentError("path_escape", "Registry lock must be a stable regular file")
-        return msvcrt.open_osfhandle(handle, os.O_RDWR | os.O_BINARY)
+        return descriptor
     except BaseException:
-        kernel32.CloseHandle(handle)
+        if descriptor is not None:
+            os.close(descriptor)
+        if owns_handle:
+            kernel32.CloseHandle(handle)
         raise
 
 
@@ -349,7 +354,7 @@ def _acquire_posix_parent(path: Path, components: list[tuple[Path, os.stat_resul
         try:
             descriptor = os.open(component.name, flags, dir_fd=current_descriptor)
         except OSError as exc:
-            if exc.errno == errno.ELOOP:
+            if exc.errno in {errno.ELOOP, errno.ENOTDIR}:
                 raise AgentError("path_escape", "Registry parent must not contain symbolic links") from exc
             raise
         descriptors.append(descriptor)

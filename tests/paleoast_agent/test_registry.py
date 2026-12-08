@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import multiprocessing
@@ -49,9 +50,16 @@ def test_acquire_posix_parent_opens_one_component_per_descriptor(monkeypatch: py
     def fake_fstat(descriptor: int) -> Any:
         return components[0][1]
 
+    real_os = registry_module.os
+    proxy_os = SimpleNamespace(
+        O_RDONLY=real_os.O_RDONLY,
+        O_DIRECTORY=getattr(real_os, "O_DIRECTORY", 0),
+        O_NOFOLLOW=getattr(real_os, "O_NOFOLLOW", 0),
+        open=fake_open,
+        fstat=fake_fstat,
+    )
     monkeypatch.setattr(registry_module, "Path", PurePosixPath)
-    monkeypatch.setattr(registry_module.os, "open", fake_open)
-    monkeypatch.setattr(registry_module.os, "fstat", fake_fstat)
+    monkeypatch.setattr(registry_module, "os", proxy_os)
     descriptors: list[int] = []
 
     result = registry_module._acquire_posix_parent(
@@ -61,6 +69,36 @@ def test_acquire_posix_parent_opens_one_component_per_descriptor(monkeypatch: py
     assert result == 3
     assert opened == [("/", None), ("tmp", 1), ("paleoast", 2)]
     assert descriptors == [1, 2, 3]
+
+
+@pytest.mark.parametrize("error_number", [errno.ELOOP, errno.ENOTDIR])
+def test_acquire_posix_parent_maps_symlink_errors_to_path_escape(
+    monkeypatch: pytest.MonkeyPatch, error_number: int
+) -> None:
+    components = [
+        (PurePosixPath("/tmp"), SimpleNamespace(st_mode=registry_module.stat.S_IFDIR, st_dev=1, st_ino=10)),
+    ]
+    real_os = registry_module.os
+
+    def fake_open(path: Path, flags: int, *, dir_fd: int | None = None) -> int:
+        if dir_fd is None:
+            return 10
+        raise OSError(error_number, "symbolic link parent")
+
+    proxy_os = SimpleNamespace(
+        O_RDONLY=real_os.O_RDONLY,
+        O_DIRECTORY=getattr(real_os, "O_DIRECTORY", 0),
+        O_NOFOLLOW=getattr(real_os, "O_NOFOLLOW", 0),
+        open=fake_open,
+        fstat=lambda descriptor: components[0][1],
+    )
+    monkeypatch.setattr(registry_module, "Path", PurePosixPath)
+    monkeypatch.setattr(registry_module, "os", proxy_os)
+
+    with pytest.raises(AgentError) as caught:
+        registry_module._acquire_posix_parent(PurePosixPath("/tmp/paleoast/registry.json"), components, [])
+
+    assert caught.value.code == "path_escape"
 
 
 def test_add_persists_canonical_record_and_resolves(tmp_path: Path) -> None:
@@ -802,6 +840,55 @@ def test_windows_read_retries_identity_change_between_open_and_lstat(
 
     assert registry.list() == {"projects": payload["projects"]}
     assert identity_changed
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows lock handles only occur on Windows")
+def test_windows_lock_uses_python_identity_for_opened_handle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import ctypes
+
+    class FileTime(ctypes.Structure):
+        _fields_ = [("dwLowDateTime", ctypes.c_uint32), ("dwHighDateTime", ctypes.c_uint32)]
+
+    class FileInformation(ctypes.Structure):
+        _fields_ = [
+            ("dwFileAttributes", ctypes.c_uint32),
+            ("ftCreationTime", FileTime),
+            ("ftLastAccessTime", FileTime),
+            ("ftLastWriteTime", FileTime),
+            ("dwVolumeSerialNumber", ctypes.c_uint32),
+            ("nFileSizeHigh", ctypes.c_uint32),
+            ("nFileSizeLow", ctypes.c_uint32),
+            ("nNumberOfLinks", ctypes.c_uint32),
+            ("nFileIndexHigh", ctypes.c_uint32),
+            ("nFileIndexLow", ctypes.c_uint32),
+        ]
+
+    lock_path = tmp_path / ".registry.json.lock"
+    lock_path.write_bytes(b"")
+    real_kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    real_get_information = real_kernel32.GetFileInformationByHandle
+    real_get_information.argtypes = [ctypes.c_void_p, ctypes.POINTER(FileInformation)]
+    real_get_information.restype = ctypes.c_int
+
+    def get_information_with_foreign_identity(handle: int, information_pointer: int) -> int:
+        pointer = ctypes.cast(information_pointer, ctypes.POINTER(FileInformation))
+        result = real_get_information(handle, pointer)
+        if result:
+            pointer.contents.dwVolumeSerialNumber ^= 0xFFFFFFFF
+        return result
+
+    proxy_kernel32 = SimpleNamespace(
+        CreateFileW=real_kernel32.CreateFileW,
+        GetFileInformationByHandle=get_information_with_foreign_identity,
+        CloseHandle=real_kernel32.CloseHandle,
+    )
+    monkeypatch.setattr(ctypes, "WinDLL", lambda *args, **kwargs: proxy_kernel32)
+
+    descriptor = registry_module._open_windows_lock_file(lock_path)
+    try:
+        assert os.fstat(descriptor).st_size == 0
+    finally:
+        os.close(descriptor)
 
 
 def test_windows_lock_symlink_is_rejected_without_touching_target(tmp_path: Path) -> None:
