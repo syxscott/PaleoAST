@@ -30,8 +30,11 @@ class SnapshotLock:
         flags |= getattr(os, "O_NOFOLLOW", 0)
         descriptor = os.open(self.path, flags, 0o600)
         try:
-            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            file_stat = os.fstat(descriptor)
+            if not stat.S_ISREG(file_stat.st_mode):
                 raise AgentError("path_escape", "Snapshot lock must be a regular file")
+            if file_stat.st_nlink != 1:
+                raise AgentError("path_escape", "Snapshot lock must not have multiple hard links")
             if os.name == "nt":
                 import msvcrt
 

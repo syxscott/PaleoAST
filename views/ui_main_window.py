@@ -2310,7 +2310,8 @@ class MainWindow(QMainWindow):
                     "token": bridge.token,
                     "method": method,
                     "params": {"patch_id": patch_path.stem},
-                }
+                },
+                actor="gui",
             )
             if not response.get("ok"):
                 error = response.get("error", {})

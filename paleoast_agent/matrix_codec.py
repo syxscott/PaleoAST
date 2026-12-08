@@ -13,6 +13,16 @@ MATRIX_FORMAT = "paleoast_matrix_v1"
 
 
 def encode_matrix(matrix: DataMatrix) -> dict[str, Any]:
+    if (
+        not isinstance(matrix.name, str)
+        or not isinstance(matrix.row_labels, list)
+        or not isinstance(matrix.col_labels, list)
+        or not all(isinstance(label, str) for label in matrix.row_labels)
+        or not all(isinstance(label, str) for label in matrix.col_labels)
+        or len(matrix.row_labels) != matrix.n_samples
+        or len(matrix.col_labels) != matrix.n_variables
+    ):
+        raise AgentError("invalid_matrix", "Matrix name and labels must be strings matching the data shape")
     rows: list[list[float | None]] = []
     for row in matrix.data:
         encoded: list[float | None] = []

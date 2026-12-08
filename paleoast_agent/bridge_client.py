@@ -2,11 +2,42 @@ from __future__ import annotations
 
 import ipaddress
 import socket
+import time
 from pathlib import Path
 from typing import Any
 
 from .errors import AgentError
 from .jsoncodec import dumps_canonical, loads_strict
+
+_BRIDGE_TIMEOUT_SECONDS = 10.0
+_MAX_RESPONSE_LINE_BYTES = 1024 * 1024
+
+
+def _remaining_time(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise AgentError("bridge_unavailable", "GUI Bridge request timed out")
+    return remaining
+
+
+def _read_response_line(connection: socket.socket, deadline: float) -> bytes:
+    line = bytearray()
+    while True:
+        connection.settimeout(_remaining_time(deadline))
+        allowance = _MAX_RESPONSE_LINE_BYTES + 1 - len(line)
+        if allowance <= 0:
+            raise AgentError("bridge_error", "GUI Bridge response exceeds the maximum line length")
+        chunk = connection.recv(min(65536, allowance))
+        if not chunk:
+            return bytes(line)
+        line.extend(chunk)
+        newline = line.find(b"\n")
+        if newline >= 0:
+            if newline > _MAX_RESPONSE_LINE_BYTES:
+                raise AgentError("bridge_error", "GUI Bridge response exceeds the maximum line length")
+            return bytes(line[: newline + 1])
+        if len(line) > _MAX_RESPONSE_LINE_BYTES:
+            raise AgentError("bridge_error", "GUI Bridge response exceeds the maximum line length")
 
 
 class BridgeClient:
@@ -86,11 +117,12 @@ class BridgeClient:
             body = dumps_canonical(request).encode("utf-8") + b"\n"
         except (AgentError, TypeError, ValueError) as exc:
             raise AgentError("bridge_error", "GUI Bridge request is not valid JSON") from exc
+        deadline = time.monotonic() + _BRIDGE_TIMEOUT_SECONDS
         try:
-            with socket.create_connection((self.host, self.port), timeout=10) as connection:
+            with socket.create_connection((self.host, self.port), timeout=_remaining_time(deadline)) as connection:
+                connection.settimeout(_remaining_time(deadline))
                 connection.sendall(body)
-                with connection.makefile("rb") as stream:
-                    line = stream.readline()
+                line = _read_response_line(connection, deadline)
         except (OSError, ValueError) as exc:
             message = self._redact(str(exc)) or "GUI Bridge request failed"
             raise AgentError("bridge_unavailable", message) from exc

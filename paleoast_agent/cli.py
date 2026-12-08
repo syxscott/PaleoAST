@@ -130,7 +130,13 @@ def _dispatch(args: argparse.Namespace) -> Any:
     if args.command == "workflow" and args.action == "run":
         working = _working_snapshot(args.root, args.work)
         recipe_path = checked_project_path(working, args.recipe)
-        recipe = loads_strict(recipe_path.read_text(encoding="utf-8"))
+        try:
+            recipe_text = recipe_path.read_text(encoding="utf-8")
+        except FileNotFoundError as exc:
+            raise AgentError("invalid_workflow", f"Workflow recipe cannot be read: {args.recipe}") from exc
+        except OSError as exc:
+            raise AgentError("workflow_io_error", f"Workflow recipe cannot be read: {args.recipe}") from exc
+        recipe = loads_strict(recipe_text)
         if not isinstance(recipe, dict) or not isinstance(recipe.get("steps"), list):
             raise AgentError("invalid_workflow", "Workflow recipe must be an object with a list of steps")
         records = AnalysisService().run_workflow(working, recipe["steps"], args.seed)
@@ -146,6 +152,10 @@ def _dispatch(args: argparse.Namespace) -> Any:
     if args.command == "approval" and args.action == "status":
         return BridgeClient(args.root).request("approval_status", {"approval_id": args.id})
     raise AgentError("invalid_command", "Unsupported command")
+
+
+def _is_argument_error(code: str) -> bool:
+    return code in _ARGUMENT_ERROR_CODES or code.endswith("_not_found")
 
 
 def _emit_error(error: dict[str, Any]) -> None:
@@ -170,7 +180,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     except AgentError as exc:
         _emit_error(exc.to_dict())
-        return 2 if exc.code in _ARGUMENT_ERROR_CODES else 1
+        return 2 if _is_argument_error(exc.code) else 1
     except ValueError as exc:
         _emit_error(
             {"code": "invalid_arguments", "message": str(exc), "details": {}, "retryable": False, "traceback": None}

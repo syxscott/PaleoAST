@@ -132,3 +132,24 @@ def test_reset_translator_enables_language_signal_with_qapplication() -> None:
     finally:
         translator.set_language(previous)
         _reset_translator()
+
+
+def test_first_i18n_import_after_qapplication_enables_language_signal() -> None:
+    pytest.importorskip("PyQt6", reason="GUI translator signal requires PyQt6")
+    run_fresh_process(
+        """
+        from PyQt6.QtWidgets import QApplication
+
+        app = QApplication.instance() or QApplication([])
+
+        from config.i18n import get_translator
+
+        translator = get_translator()
+        assert app is not None
+        assert hasattr(translator, "language_changed")
+        seen = []
+        translator.language_changed.connect(seen.append)
+        translator.set_language("zh")
+        assert seen == ["zh"]
+        """
+    )

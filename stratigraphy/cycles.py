@@ -2251,37 +2251,96 @@ class CycleAnalyzer:
         self._last_result = result
         return result
 
-    def autocorrelation(self, values: npt.NDArray, **kwargs) -> ACFResult:
+    def autocorrelation(
+        self,
+        values: npt.NDArray,
+        max_lag: int | None = None,
+        nlags: int | None = None,
+        confidence: float = 0.95,
+        min_samples: int = MIN_SAMPLES,
+    ) -> ACFResult:
         """See :func:`autocorrelation`."""
-        return self._record(autocorrelation(values, **kwargs))  # type: ignore[no-any-return]
+        return self._record(
+            autocorrelation(
+                values,
+                max_lag=max_lag,
+                nlags=nlags,
+                confidence=confidence,
+                min_samples=min_samples,
+            )
+        )  # type: ignore[no-any-return]
 
     def prewhiten(self, values: npt.NDArray, d: int = 1) -> PrewhitenResult:
         """See :func:`ar1_prewhiten`."""
         return self._record(ar1_prewhiten(values, d=d))  # type: ignore[no-any-return]
 
-    def redfit(self, time: npt.NDArray, values: npt.NDArray, **kwargs) -> RedfitResult:
+    def redfit(
+        self,
+        time: npt.NDArray,
+        values: npt.NDArray,
+        detrend: bool = True,
+        n_periods: int | None = None,
+        window: float = REDFIT_WINDOW,
+        fap_level: float = 0.05,
+        n_simulations: int = 100,
+        random_seed: int | None = None,
+    ) -> RedfitResult:
         """See :func:`redfit`."""
-        return self._record(redfit(time, values, **kwargs))  # type: ignore[no-any-return]
+        return self._record(
+            redfit(
+                time,
+                values,
+                detrend=detrend,
+                n_periods=n_periods,
+                window=window,
+                fap_level=fap_level,
+                n_simulations=n_simulations,
+                random_seed=random_seed,
+            )
+        )  # type: ignore[no-any-return]
 
-    def multitaper(self, values: npt.NDArray, **kwargs) -> MultitaperResult:
+    def multitaper(
+        self,
+        values: npt.NDArray,
+        NW: float = 3.0,
+        n_periods: int | None = None,
+        fap_level: float = 0.05,
+    ) -> MultitaperResult:
         """See :func:`multitaper_spectrum`."""
-        return self._record(multitaper_spectrum(values, **kwargs))  # type: ignore[no-any-return]
+        return self._record(multitaper_spectrum(values, NW=NW, n_periods=n_periods, fap_level=fap_level))  # type: ignore[no-any-return]
 
-    def cross_correlation(self, x: npt.NDArray, y: npt.NDArray, **kwargs) -> CrossCorrResult:
+    def cross_correlation(
+        self,
+        x: npt.NDArray,
+        y: npt.NDArray,
+        max_lag: int | None = None,
+        confidence: float = 0.95,
+    ) -> CrossCorrResult:
         """See :func:`cross_correlation`."""
-        return self._record(cross_correlation(x, y, **kwargs))  # type: ignore[no-any-return]
+        return self._record(cross_correlation(x, y, max_lag=max_lag, confidence=confidence))  # type: ignore[no-any-return]
 
-    def runs(self, values: npt.NDArray, **kwargs) -> RunsResult:
+    def runs(self, values: npt.NDArray, expected_sign: float = 0.0, max_exact_n: int = 60) -> RunsResult:
         """See :func:`runs_test`."""
-        return self._record(runs_test(values, **kwargs))  # type: ignore[no-any-return]
+        return self._record(runs_test(values, expected_sign=expected_sign, max_exact_n=max_exact_n))  # type: ignore[no-any-return]
 
-    def mann_kendall(self, values: npt.NDArray, **kwargs) -> MannKendallResult:
+    def mann_kendall(
+        self,
+        values: npt.NDArray,
+        times: npt.NDArray | None = None,
+        pre_whitened: bool = False,
+    ) -> MannKendallResult:
         """See :func:`mann_kendall`."""
-        return self._record(mann_kendall(values, **kwargs))  # type: ignore[no-any-return]
+        return self._record(mann_kendall(values, times=times, pre_whitened=pre_whitened))  # type: ignore[no-any-return]
 
-    def autoassociation(self, time: npt.NDArray, values: npt.NDArray, **kwargs) -> AutoassociationResult:
+    def autoassociation(
+        self,
+        time: npt.NDArray,
+        values: npt.NDArray,
+        n_bins: int | None = None,
+        max_pairs: int = 2_000_000,
+    ) -> AutoassociationResult:
         """See :func:`autoassociation`."""
-        return self._record(autoassociation(time, values, **kwargs))  # type: ignore[no-any-return]
+        return self._record(autoassociation(time, values, n_bins=n_bins, max_pairs=max_pairs))  # type: ignore[no-any-return]
 
     @property
     def last_result(self) -> object | None:

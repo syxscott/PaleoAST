@@ -101,7 +101,7 @@ class ProjectStore:
             for filename, payload in prepared_results:
                 self.write_json_at(Path("results") / filename, payload)
             self.save(project)
-        except Exception:
+        except BaseException:
             self._cleanup_failed_create(root_existed, directories)
             raise
         return project

@@ -1289,7 +1289,8 @@ def test_agent_patch_selection_requests_bound_patch(main_window, monkeypatch, tm
             "token": "token",
             "method": request_method,
             "params": {"patch_id": "agent_001"},
-        }
+        },
+        actor="gui",
     )
 
 

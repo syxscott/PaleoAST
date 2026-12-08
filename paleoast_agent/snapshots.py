@@ -4,11 +4,12 @@ import os
 import re
 import shutil
 import stat
+import tempfile
 from pathlib import Path
 from typing import Any
 
 from .errors import AgentError
-from .hashing import hash_tree
+from .hashing import hash_tree, is_hash_excluded
 from .paths import checked_project_path, ensure_tree_within_root
 from .project import HASH_EXCLUDES, ProjectStore
 
@@ -60,23 +61,47 @@ class SnapshotService:
         if target.exists() or target.is_symlink():
             raise AgentError("snapshot_exists", f"Snapshot already exists: {identifier}")
 
+    def _temporary_snapshot(self, target: Path) -> tuple[Path, Path]:
+        temporary_root = Path(tempfile.mkdtemp(prefix=f".{target.name}-", suffix=".tmp", dir=target.parent))
+        return temporary_root, temporary_root / "snapshot"
+
+    @staticmethod
+    def _publish_snapshot(temporary: Path, target: Path, identifier: str) -> None:
+        try:
+            os.rename(temporary, target)
+        except OSError as exc:
+            if target.exists() or target.is_symlink():
+                raise AgentError("snapshot_exists", f"Snapshot already exists: {identifier}") from exc
+            raise
+
     def create(self, snapshot_id: str) -> dict[str, Any]:
         identifier = checked_identifier(snapshot_id)
         target = self._snapshot_path(identifier)
         self._ensure_available(target, identifier)
         ensure_tree_within_root(self.store.root)
+        temporary_root, temporary = self._temporary_snapshot(target)
+
+        def ignore_runtime_paths(directory: str, names: list[str]) -> set[str]:
+            relative = Path(directory).relative_to(self.store.root)
+            return {name for name in names if is_hash_excluded(relative / name, HASH_EXCLUDES)}
+
         try:
             shutil.copytree(
                 self.store.root,
-                target,
-                ignore=shutil.ignore_patterns(*HASH_EXCLUDES),
+                temporary,
+                ignore=ignore_runtime_paths,
                 symlinks=True,
             )
-            ensure_tree_within_root(target)
-            return {"snapshot_id": identifier, "hash": self.hash(identifier)}
-        except Exception:
-            _remove_partial_target(target)
+            ensure_tree_within_root(temporary)
+            snapshot_hash = hash_tree(temporary, HASH_EXCLUDES)
+            self._ensure_available(target, identifier)
+            self._publish_snapshot(temporary, target, identifier)
+        except BaseException:
+            _remove_partial_target(temporary_root)
             raise
+        finally:
+            _remove_partial_target(temporary_root)
+        return {"snapshot_id": identifier, "hash": snapshot_hash}
 
     def create_working_copy(self, base_snapshot_id: str, working_snapshot_id: str) -> Path:
         source = self._snapshot_path(base_snapshot_id)
@@ -85,12 +110,17 @@ class SnapshotService:
             raise AgentError("snapshot_not_found", f"Unknown base snapshot: {base_snapshot_id}")
         self._ensure_available(target, working_snapshot_id)
         ensure_tree_within_root(source)
+        temporary_root, temporary = self._temporary_snapshot(target)
         try:
-            shutil.copytree(source, target, symlinks=True)
-            ensure_tree_within_root(target)
-        except Exception:
-            _remove_partial_target(target)
+            shutil.copytree(source, temporary, symlinks=True)
+            ensure_tree_within_root(temporary)
+            self._ensure_available(target, working_snapshot_id)
+            self._publish_snapshot(temporary, target, working_snapshot_id)
+        except BaseException:
+            _remove_partial_target(temporary_root)
             raise
+        finally:
+            _remove_partial_target(temporary_root)
         return target
 
     def hash(self, snapshot_id: str) -> str:

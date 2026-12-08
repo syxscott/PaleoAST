@@ -482,25 +482,30 @@ class ConsoleLogHandler(QObject, logging.Handler):
         # answers true for the wrong one.
         app = QApplication.instance()
         if app is None or (self._app_ref is not None and app is not self._app_ref()):
-            self.close()
+            self._closed = True
             return
         console = self._console
         if console is None:
             # The console is gone, so the "emit into the void" state is
-            # unrepresentable rather than merely detectable. Detach so later
-            # records cost nothing.
-            self.close()
+            # unrepresentable rather than merely detectable. Mark closed so
+            # later records cost nothing.
+            self._closed = True
             return
         try:
             # Checked BEFORE emitting because the emit is the uncatchable part:
             # PyQt6 aborts the process instead of raising when a signal
             # reaches a receiver whose C++ object is gone.
             if sip.isdeleted(console):
-                self.close()
+                self._closed = True
                 return
         except (RuntimeError, TypeError):
-            self.close()
+            self._closed = True
             return
+
+        # Never call close() from emit(): Logger.callHandlers iterates the live
+        # root.handlers list, so removing ourselves here would shift the next
+        # handler into the current iterator position and silently skip it.
+        # Explicit closeEvent/destroyed hooks still detach the handler.
 
         try:
             msg = self.format(record)

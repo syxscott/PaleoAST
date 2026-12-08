@@ -10,7 +10,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from PyQt6.QtCore import QObject, pyqtSignal
+from PyQt6.QtCore import QObject, QTimer, pyqtSignal
 from PyQt6.QtNetwork import QHostAddress, QTcpServer, QTcpSocket
 
 from models.data_matrix import DataMatrix
@@ -159,6 +159,41 @@ class AgentBridgeServer(QObject):
             },
         )
 
+    def _approval_content_error(self, approval: dict[str, Any]) -> AgentError | None:
+        project_root = Path(approval["project_root"])
+        try:
+            if approval["action"] == "rollback":
+                expected = approval["backup_hash"]
+                actual = SnapshotService(ProjectStore(project_root)).hash(approval["preview"]["backup_snapshot"])
+                reason = "backup_content_changed"
+                hash_field = "backup_hash"
+            else:
+                expected = approval["patch_hash"]
+                actual = PatchService.patch_hash(project_root, approval["patch_id"])
+                reason = "patch_content_changed"
+                hash_field = "patch_hash"
+        except (AgentError, OSError) as exc:
+            return AgentError(
+                "stale_approval",
+                "Approved content is no longer available",
+                {
+                    "reason": "approval_content_unavailable",
+                    "error": self._error_dict(exc),
+                },
+            )
+        if actual == expected:
+            return None
+        return AgentError(
+            "stale_approval",
+            "Approved content changed after approval was requested",
+            {
+                "reason": reason,
+                "approval_project_root": approval["project_root"],
+                "expected": {hash_field: expected},
+                "actual": {hash_field: actual},
+            },
+        )
+
     def _connection_info(self) -> dict[str, Any]:
         return {"host": "127.0.0.1", "port": self.port, "token": self.token}
 
@@ -206,6 +241,8 @@ class AgentBridgeServer(QObject):
             return self._failure(AgentError("invalid_request", "Bridge request must be UTF-8 JSON")), True
         except AgentError as exc:
             return self._failure(exc), True
+        except RecursionError:
+            return self._failure(AgentError("invalid_request", "Bridge request JSON is nested too deeply")), True
         response = self._handle_request(request)
         error_code = response.get("error", {}).get("code")
         return response, error_code == "invalid_request"
@@ -214,7 +251,7 @@ class AgentBridgeServer(QObject):
         self._clients.pop(client, None)
         client.disconnectFromHost()
 
-    def _handle_request(self, request: Any) -> dict[str, Any]:
+    def _handle_request(self, request: Any, *, actor: str = "agent") -> dict[str, Any]:
         with self._lock:
             if self._closed:
                 return self._failure(AgentError("bridge_closed", "GUI Bridge is closed"))
@@ -223,9 +260,13 @@ class AgentBridgeServer(QObject):
             if not isinstance(request, dict):
                 return self._failure(AgentError("invalid_request", "Bridge request must be a JSON object"))
             token = request.get("token")
-            if not isinstance(token, str) or not secrets.compare_digest(
-                token.encode("utf-8"), self.token.encode("utf-8")
-            ):
+            if not isinstance(token, str):
+                return self._failure(AgentError("unauthorized", "Invalid bridge token"))
+            try:
+                token_bytes = token.encode("utf-8")
+            except UnicodeEncodeError:
+                return self._failure(AgentError("invalid_request", "Bridge token must be valid Unicode"))
+            if not secrets.compare_digest(token_bytes, self.token.encode("utf-8")):
                 return self._failure(AgentError("unauthorized", "Invalid bridge token"))
             method = request.get("method")
             if not isinstance(method, str) or not method:
@@ -240,12 +281,14 @@ class AgentBridgeServer(QObject):
                 result = self._dispatch(method, params)
             except Exception as exc:
                 error = self._error_dict(exc)
-                audit_error = self._audit(audit_method, "failed", {"code": error["code"]})
+                audit_error = self._audit(audit_method, "failed", {"code": error["code"]}, actor=actor)
                 response = {"ok": False, "error": error}
                 if audit_error is not None:
                     response["audit_error"] = audit_error
                 return response
-            audit_error = self._audit(audit_method, "succeeded", {"params": self._audit_params(method, params)})
+            audit_error = self._audit(
+                audit_method, "succeeded", {"params": self._audit_params(method, params)}, actor=actor
+            )
             response = {"ok": True, "result": result}
             if audit_error is not None:
                 response["audit_error"] = audit_error
@@ -272,10 +315,12 @@ class AgentBridgeServer(QObject):
             return self._request_rollback(params["patch_id"])
         return self._approval_status(params["approval_id"])
 
-    def _audit(self, method: str, status: str, details: dict[str, Any]) -> dict[str, Any] | None:
+    def _audit(
+        self, method: str, status: str, details: dict[str, Any], *, actor: str = "agent"
+    ) -> dict[str, Any] | None:
         if self._project_root is None:
             return None
-        return self._write_audit(self._project_root, method, "agent", status, details)
+        return self._write_audit(self._project_root, method, actor, status, details)
 
     def _write_audit(
         self,
@@ -372,11 +417,12 @@ class AgentBridgeServer(QObject):
                 "action": "apply",
                 "status": "pending",
                 "preview": copy.deepcopy(gui_preview),
+                "patch_hash": preview["patch_hash"],
                 "project_root": str(store.root),
                 "gui_state_hash": gui_state_hash,
                 "gui_state_revision": self._gui_state_revision,
             }
-        self.approval_requested.emit(approval_id, gui_preview)
+        QTimer.singleShot(0, lambda aid=approval_id, preview=gui_preview: self.approval_requested.emit(aid, preview))
         return {"approval_id": approval_id, "status": "pending"}
 
     def _request_rollback(self, patch_id: str) -> dict[str, Any]:
@@ -391,11 +437,15 @@ class AgentBridgeServer(QObject):
         backup_snapshot = journal.get("backup_snapshot")
         if not isinstance(backup_snapshot, str) or not backup_snapshot:
             raise AgentError("patch_not_applied", "The active applied transaction has no backup snapshot")
+        backup_hash = journal.get("backup_hash")
+        if not isinstance(backup_hash, str) or not backup_hash:
+            backup_hash = SnapshotService(store).hash(backup_snapshot)
         approval_id = uuid.uuid4().hex
         preview = {
             "action": "rollback",
             "patch_id": patch_id,
             "backup_snapshot": backup_snapshot,
+            "backup_hash": backup_hash,
             "project_root": str(store.root),
         }
         with self._lock:
@@ -404,11 +454,12 @@ class AgentBridgeServer(QObject):
                 "action": "rollback",
                 "status": "pending",
                 "preview": copy.deepcopy(preview),
+                "backup_hash": backup_hash,
                 "project_root": str(store.root),
                 "gui_state_hash": gui_state_hash,
                 "gui_state_revision": self._gui_state_revision,
             }
-        self.approval_requested.emit(approval_id, preview)
+        QTimer.singleShot(0, lambda aid=approval_id, payload=preview: self.approval_requested.emit(aid, payload))
         return {"approval_id": approval_id, "status": "pending"}
 
     def _approval_status(self, approval_id: str) -> dict[str, Any]:
@@ -448,6 +499,22 @@ class AgentBridgeServer(QObject):
                 if audit_error is not None:
                     approval["audit_error"] = audit_error
                 raise error
+            if approval["status"] == "pending":
+                content_error = self._approval_content_error(approval)
+                if content_error is not None:
+                    approval["status"] = "rejected"
+                    approval["error"] = content_error.to_dict()
+                    audit_error = self._write_audit(
+                        project_root,
+                        "patch_approval",
+                        "gui",
+                        "rejected",
+                        {"patch_id": approval["patch_id"], "reason": content_error.details["reason"]},
+                        approval_id,
+                    )
+                    if audit_error is not None:
+                        approval["audit_error"] = audit_error
+                    raise content_error
             if approval["status"] != "pending":
                 error = approval.get("error")
                 if approved and isinstance(error, dict) and error.get("code") == "stale_approval":
@@ -470,10 +537,20 @@ class AgentBridgeServer(QObject):
                 return copy.deepcopy(approval)
             try:
                 if approval["action"] == "rollback":
-                    result = PatchService.rollback(project_root, approval["patch_id"], approval_id)
+                    result = PatchService.rollback(
+                        project_root,
+                        approval["patch_id"],
+                        approval_id,
+                        expected_backup_hash=approval["backup_hash"],
+                    )
                     approval["status"] = "rolled_back"
                 else:
-                    result = PatchService.apply(project_root, approval["patch_id"], approval_id)
+                    result = PatchService.apply(
+                        project_root,
+                        approval["patch_id"],
+                        approval_id,
+                        expected_patch_hash=approval["patch_hash"],
+                    )
                     approval["status"] = "applied"
             except Exception as exc:
                 approval["status"] = "failed"

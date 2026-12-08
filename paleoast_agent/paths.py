@@ -107,7 +107,7 @@ def normalized_path_key(value: str | Path) -> str:
 def is_protected_project_path(value: str | Path) -> bool:
     text = value.as_posix() if isinstance(value, Path) else value
     relative = safe_relative_path(text, allow_windows_aliases=True)
-    first = normalized_path_key(relative.parts[0])
+    first = normalized_path_key(relative.parts[0]).casefold()
     return first in {"audit.jsonl", "agent-bridge.json", "snapshots", "patches", ".paleoast"}
 
 
@@ -194,8 +194,11 @@ def append_no_follow(path: Path, data: bytes) -> None:
     flags |= getattr(os, "O_NOFOLLOW", 0)
     descriptor = os.open(path, flags, 0o600)
     with os.fdopen(descriptor, "ab", closefd=True) as handle:
-        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+        file_stat = os.fstat(handle.fileno())
+        if not stat.S_ISREG(file_stat.st_mode):
             raise AgentError("path_escape", "Runtime path must be a regular file")
+        if file_stat.st_nlink != 1:
+            raise AgentError("path_escape", "Runtime file must not have multiple hard links")
         handle.write(data)
         handle.flush()
         os.fsync(handle.fileno())

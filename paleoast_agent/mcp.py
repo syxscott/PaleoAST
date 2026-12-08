@@ -104,6 +104,9 @@ def build_server(project_root: Path) -> FastMCP:
                 return func(*args, **kwargs)
             except AgentError as exc:
                 raise ValueError(dumps_canonical(exc.to_dict())) from exc
+            except OSError as exc:
+                error = AgentError("resource_io_error", str(exc) or "Resource could not be read")
+                raise ValueError(dumps_canonical(error.to_dict())) from exc
 
         return wrapper
 
@@ -285,7 +288,10 @@ def build_server(project_root: Path) -> FastMCP:
         snapshot_root = _snapshot_root(root, snapshot_id)
         relative = safe_relative_path(unquote(artifact_path))
         target = checked_project_path(snapshot_root, relative)
-        return target.read_bytes()
+        try:
+            return target.read_bytes()
+        except FileNotFoundError as exc:
+            raise AgentError("artifact_not_found", f"Unknown artifact: {relative.as_posix()}") from exc
 
     server._paleoast_jobs = jobs
     return server

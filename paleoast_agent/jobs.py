@@ -20,6 +20,7 @@ from .project import ProjectStore
 from .snapshots import checked_identifier
 
 _TERMINAL_STATES = frozenset({"succeeded", "failed", "cancelled"})
+_FINAL_RESULT_DRAIN_S = 0.2
 
 
 def _error_payload(exc: Exception) -> dict[str, Any]:
@@ -56,7 +57,7 @@ def _analysis_worker(
     try:
         working_root = ProjectStore(Path(project_root)).root / "snapshots" / checked_identifier(working_snapshot_id)
         output.put({"type": "progress", "value": 0.1, "message": "analysis_started"})
-        record = AnalysisService().run(working_root, analysis, params, seed)
+        record = AnalysisService().run(working_root, analysis, params, seed, lock_held=True)
         output.put({"type": "progress", "value": 0.8, "message": "analysis_finished"})
         output.put({"type": "progress", "value": 1.0, "message": "artifacts_finished"})
         output.put({"status": "succeeded", "record": record.to_dict()})
@@ -84,7 +85,7 @@ def _workflow_worker(
                 {"type": "progress", "value": len(records) / max(len(steps), 1), "message": "workflow_step_finished"}
             )
 
-        AnalysisService().run_workflow(working_root, steps, seed, on_record=collect_record)
+        AnalysisService().run_workflow(working_root, steps, seed, on_record=collect_record, lock_held=True)
         output.put({"status": "succeeded", "records": records})
     except Exception as exc:
         output.put({"status": "failed", "error": _error_payload(exc), "records": records})
@@ -262,6 +263,16 @@ class JobManager:
                 self._drain_progress(job)
             except Exception as exc:
                 cleanup_error = exc
+            if (
+                job.pending_result is None
+                and outcome is not None
+                and (outcome[0] == "cancelled" or (outcome[1] or {}).get("code") in {"job_timeout", "job_no_result"})
+            ):
+                try:
+                    self._drain_progress(job, timeout=_FINAL_RESULT_DRAIN_S)
+                except Exception as exc:
+                    if cleanup_error is None:
+                        cleanup_error = exc
             if job.pending_result is not None and outcome is not None:
                 if outcome[0] == "cancelled" or (outcome[1] or {}).get("code") in {"job_timeout", "job_no_result"}:
                     outcome = self._result_outcome(job.pending_result)
@@ -285,12 +296,12 @@ class JobManager:
             if job.pending_result is not None:
                 return self._result_outcome(job.pending_result)
             if job.cancel_event.is_set():
-                self._drain_progress(job)
+                self._drain_progress(job, timeout=_FINAL_RESULT_DRAIN_S)
                 if job.pending_result is not None:
                     return self._result_outcome(job.pending_result)
                 return "cancelled", None, None
             if job.timeout_s is not None and time.monotonic() - job.started_at > job.timeout_s:
-                self._drain_progress(job)
+                self._drain_progress(job, timeout=_FINAL_RESULT_DRAIN_S)
                 if job.pending_result is not None:
                     return self._result_outcome(job.pending_result)
                 return "failed", _job_error("job_timeout", "Job timed out", retryable=True), None
@@ -313,15 +324,22 @@ class JobManager:
             return "succeeded", None, result
         return "failed", result.get("error") or _job_error("job_failed", "Worker failed"), result
 
-    def _drain_progress(self, job: _Job) -> None:
+    def _drain_progress(self, job: _Job, timeout: float = 0.0) -> None:
         output = job.output
         if output is None:
             return
+        deadline = time.monotonic() + max(timeout, 0.0)
         while True:
             try:
                 item = output.get_nowait()
             except queue.Empty:
-                return
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return
+                try:
+                    item = output.get(timeout=remaining)
+                except queue.Empty:
+                    return
             if item.get("type") == "progress":
                 with self._lock:
                     job.progress = float(item["value"])
@@ -329,6 +347,7 @@ class JobManager:
             else:
                 with self._lock:
                     job.pending_result = item
+                return
 
     @staticmethod
     def _stop_process(process: Any) -> None:

@@ -186,6 +186,7 @@ class TestLoggingShutdown:
 
             root.info("after the application")   # what used to abort the runner
             print("AFTER_OK", flush=True)
+            print("CLOSED=%s" % console._handler._closed, flush=True)
             print("STILL_ATTACHED=%s" % any(
                 isinstance(h, ConsoleLogHandler) for h in root.handlers), flush=True)
             """
@@ -195,10 +196,63 @@ class TestLoggingShutdown:
         assert proc.returncode == 0, f"child exited {proc.returncode} (134 = SIGABRT)\n{combined[-1500:]}"
         assert "Fatal Python error" not in combined, combined[-1500:]
         assert "BEFORE_OK" in combined and "AFTER_OK" in combined, combined[-1500:]
-        assert "STILL_ATTACHED=False" in combined, (
-            "the handler should detach itself once its application is gone, "
-            f"so later records are cheap no-ops:\n{combined[-1500:]}"
+        assert "CLOSED=True" in combined, combined[-1500:]
+        assert "STILL_ATTACHED=True" in combined, (
+            "emit() must only mark the stale handler closed; removing it from "
+            "root.handlers during Logger.callHandlers would skip the next handler. "
+            f"Lifecycle hooks still detach it explicitly.\n{combined[-1500:]}"
         )
+
+    def test_stale_console_handler_does_not_skip_later_handlers(self):
+        """A stale Qt handler must not mutate root.handlers during dispatch.
+
+        Logger.callHandlers iterates the live handler list. Removing the stale
+        ConsoleLogHandler inside emit() shifts the next handler into the current
+        iterator position, so pytest's caplog (and any later application handler)
+        silently misses the same record.
+        """
+        child = textwrap.dedent(
+            """
+            import os, sys, logging
+            os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+            from PyQt6.QtWidgets import QApplication
+
+            app = QApplication([])
+            from views.diagnostic_console import DiagnosticConsole
+            import views.diagnostic_console as dc
+
+            root = logging.getLogger()
+            root.setLevel(logging.INFO)
+            console = DiagnosticConsole()
+            handler = console._handler
+
+            class Capture(logging.Handler):
+                def __init__(self):
+                    super().__init__()
+                    self.messages = []
+
+                def emit(self, record):
+                    self.messages.append(record.getMessage())
+
+            capture = Capture()
+            root.addHandler(capture)
+
+            class _Application:
+                @staticmethod
+                def instance():
+                    return None
+
+            dc.QApplication = _Application
+            root.info("after stale")
+            print("CAPTURED=%s" % capture.messages, flush=True)
+            print("CLOSED=%s" % handler._closed, flush=True)
+            """
+        )
+        proc = _run_in_subprocess(child)
+        combined = (proc.stdout or "") + (proc.stderr or "")
+        assert proc.returncode == 0, f"child exited {proc.returncode}\n{combined[-1500:]}"
+        assert "CAPTURED=['after stale']" in combined, combined[-1500:]
+        assert "CLOSED=True" in combined, combined[-1500:]
 
     def test_emit_after_the_console_is_destroyed_does_not_abort(self):
         """A log record after the console dies must not kill the process.

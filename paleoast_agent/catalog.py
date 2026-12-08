@@ -4,9 +4,38 @@ import inspect
 from typing import Any
 
 from plugins import get_plugin_registry, register_builtin_analyses
+from plugins.base import data_slot_names
 
 from .errors import AgentError
 from .jsoncodec import to_jsonable
+
+
+def plugin_parameter_signature(plugin: Any) -> inspect.Signature:
+    """Return a plugin signature, falling back to its bound analyze method."""
+    signature_method = getattr(plugin, "parameter_signature", None)
+    if callable(signature_method):
+        return signature_method()
+    signature = inspect.signature(plugin.analyze)
+    data_slots = set(data_slot_names(signature))
+    if not data_slots:
+        first_positional = next(
+            (
+                name
+                for name, parameter in signature.parameters.items()
+                if parameter.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            ),
+            None,
+        )
+        if first_positional is not None:
+            data_slots.add(first_positional)
+    parameters = [
+        parameter
+        for name, parameter in signature.parameters.items()
+        if name != "self"
+        and name not in data_slots
+        and parameter.kind not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+    ]
+    return signature.replace(parameters=parameters)
 
 
 class CatalogService:
@@ -28,7 +57,7 @@ class CatalogService:
         plugin = self.registry.get(name)
         if plugin is None:
             raise AgentError("analysis_not_found", f"Unknown analysis: {name}")
-        signature = plugin.parameter_signature()
+        signature = plugin_parameter_signature(plugin)
         return {
             "name": name,
             "category": plugin.category,

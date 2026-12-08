@@ -74,12 +74,37 @@ _translator: _TranslatorBase | None = None
 _init_lock = threading.Lock()
 
 
+def _create_translator() -> _TranslatorBase:
+    qt_widgets = sys.modules.get("PyQt6.QtWidgets")
+    qapplication = getattr(qt_widgets, "QApplication", None)
+    if qapplication is None or qapplication.instance() is None:
+        return _TranslatorBase()
+
+    from PyQt6.QtCore import QObject, pyqtSignal
+
+    class _QtTranslator(QObject, _TranslatorBase):
+        language_changed = pyqtSignal(str)
+
+        def __init__(self) -> None:
+            _TranslatorBase.__init__(self)
+            QObject.__init__(self)
+
+        def set_language(self, lang: str) -> None:
+            with self._lock:
+                old = self._current_lang
+                self._current_lang = lang
+            if old != lang:
+                self.language_changed.emit(lang)
+
+    return _QtTranslator()
+
+
 def _get_or_create_translator() -> _TranslatorBase:
     global _translator
     if _translator is None:
         with _init_lock:
             if _translator is None:
-                _translator = _TranslatorBase()
+                _translator = _create_translator()
     return _translator
 
 
@@ -87,28 +112,7 @@ def _reset_translator() -> None:
     """Reset the singleton, enabling Qt signals when QApplication exists."""
     global _translator
     with _init_lock:
-        _translator = None
-        qt_widgets = sys.modules.get("PyQt6.QtWidgets")
-        qapplication = getattr(qt_widgets, "QApplication", None)
-        if qapplication is None or qapplication.instance() is None:
-            return
-        from PyQt6.QtCore import QObject, pyqtSignal
-
-        class _QtTranslator(QObject, _TranslatorBase):
-            language_changed = pyqtSignal(str)
-
-            def __init__(self) -> None:
-                _TranslatorBase.__init__(self)
-                QObject.__init__(self)
-
-            def set_language(self, lang: str) -> None:
-                with self._lock:
-                    old = self._current_lang
-                    self._current_lang = lang
-                if old != lang:
-                    self.language_changed.emit(lang)
-
-        _translator = _QtTranslator()
+        _translator = _create_translator()
 
 
 def get_translator() -> _TranslatorBase:

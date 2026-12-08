@@ -313,10 +313,11 @@ def test_apply_request_waits_for_user_approval(app, tmp_path):
         response = _request(bridge, "request_apply_patch", {"patch_id": "agent_001"})
         assert response["ok"] is True
         assert response["result"]["status"] == "pending"
+        app.processEvents()
         assert seen and not (root / "results" / "run_001.json").exists()
 
         completed = bridge.complete_approval(response["result"]["approval_id"], True)
-        assert completed["status"] == "applied"
+        assert completed["status"] == "applied", completed
         assert (root / "results" / "run_001.json").exists()
         assert updated and "run_001" in updated[0][1]
         assert updated[0][0] is not matrix
@@ -336,6 +337,7 @@ def test_rollback_request_waits_for_user_approval(app, tmp_path):
         bridge.project_updated.connect(lambda matrix, results: updated.append((matrix, results)))
         response = _request(bridge, "request_rollback_patch", {"patch_id": "agent_001"})
         assert response["ok"] is True
+        app.processEvents()
         assert seen and seen[0][1]["action"] == "rollback"
         completed = bridge.complete_approval(response["result"]["approval_id"], True)
         assert completed["status"] == "rolled_back"
@@ -362,7 +364,7 @@ def test_approval_rejection_is_audited_without_applying(app, tmp_path):
 def test_approval_failure_is_audited_without_project_updated(app, tmp_path, monkeypatch):
     root, matrix = _patch_project(tmp_path)
 
-    def fail_apply(project_root, patch_id, approval_id):
+    def fail_apply(project_root, patch_id, approval_id, *, expected_patch_hash=None):
         raise AgentError("apply_failed", "Simulated apply failure")
 
     monkeypatch.setattr(PatchService, "apply", staticmethod(fail_apply))

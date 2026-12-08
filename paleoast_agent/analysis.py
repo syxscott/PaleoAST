@@ -9,6 +9,7 @@ import time
 import traceback
 import types
 import uuid
+import warnings
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from importlib.metadata import PackageNotFoundError, version
@@ -16,15 +17,17 @@ from pathlib import Path
 from typing import Annotated, Any, Literal, Union, get_args, get_origin
 
 import numpy as np
+from matplotlib.figure import Figure
 
 from models.data_matrix import DataMatrix
 from plugins.base import AnalysisResult
 
 from .artifacts import ArtifactService
-from .catalog import CatalogService
+from .catalog import CatalogService, plugin_parameter_signature
 from .errors import AgentError
 from .hashing import sha256_bytes
 from .jsoncodec import dumps_canonical, to_jsonable
+from .locking import SnapshotLock
 from .matrix_codec import encode_matrix
 from .paths import checked_output_path, publish_files
 from .project import ProjectStore, utc_now
@@ -109,16 +112,26 @@ class AnalysisService:
     def __init__(self) -> None:
         self.catalog = CatalogService()
 
-    def _validate_parameters(self, plugin: Any, params: dict[str, Any]) -> dict[str, Any]:
+    def _validate_parameters(self, plugin: Any, params: dict[str, Any], seed: int | None = None) -> dict[str, Any]:
         if not isinstance(params, dict):
             raise AgentError("invalid_parameters", "Analysis parameters must be a JSON object")
-        signature = plugin.parameter_signature()
+        signature = plugin_parameter_signature(plugin)
+        supplied = dict(params)
+        if seed is not None and "seed" not in supplied and "random_seed" not in supplied:
+            for name in ("random_seed", "seed"):
+                parameter = signature.parameters.get(name)
+                if parameter is not None and parameter.kind in (
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    inspect.Parameter.KEYWORD_ONLY,
+                ):
+                    supplied[name] = seed
+                    break
         try:
-            signature.bind(**params)
+            signature.bind(**supplied)
         except TypeError as exc:
             raise AgentError("invalid_parameters", str(exc)) from exc
         try:
-            normalized = to_jsonable(params)
+            normalized = to_jsonable(supplied)
         except AgentError as exc:
             raise AgentError("invalid_parameters", str(exc)) from exc
         for name, value in normalized.items():
@@ -127,54 +140,80 @@ class AnalysisService:
                 raise AgentError("invalid_parameters", f"Parameter {name!r} must match {parameter.annotation}")
         return normalized
 
+    @contextmanager
+    def _snapshot_access(self, working_root: Path, lock_held: bool) -> Iterator[None]:
+        if lock_held:
+            yield
+            return
+        root = Path(working_root).resolve()
+        ProjectStore(root).load()
+        with SnapshotLock(root.parent.parent, root.name):
+            yield
+
     def run(
         self,
         working_root: Path,
         analysis: str,
         params: dict[str, Any],
         seed: int | None = None,
+        *,
+        lock_held: bool = False,
+    ) -> RunRecord:
+        with self._snapshot_access(working_root, lock_held):
+            return self._run_analysis(working_root, analysis, params, seed)
+
+    def _run_analysis(
+        self,
+        working_root: Path,
+        analysis: str,
+        params: dict[str, Any],
+        seed: int | None,
     ) -> RunRecord:
         project = ProjectStore(working_root).load()
         plugin = self.catalog.registry.get(analysis)
         if plugin is None:
             raise AgentError("analysis_not_found", f"Unknown analysis: {analysis}")
-        normalized_params = self._validate_parameters(plugin, params)
+        normalized_params = self._validate_parameters(plugin, params, seed)
 
         run_id = f"{utc_now().replace(':', '').replace('+', '')}_{uuid.uuid4().hex[:8]}"
         input_hash = sha256_bytes(dumps_canonical(encode_matrix(project.matrix)).encode("utf-8"))
         started_at = utc_now()
         started_clock = time.monotonic()
+        warning_records: list[warnings.WarningMessage] = []
         try:
-            with seeded_random(seed):
-                outcome = plugin.analyze(project.matrix.data, **params)
-            payload = outcome.data if isinstance(outcome, AnalysisResult) else outcome
-            success = outcome.success if isinstance(outcome, AnalysisResult) else True
-            summary = ""
-            warnings: list[str] = []
-            if isinstance(outcome, AnalysisResult):
-                summary = str(outcome.metadata.get("summary", ""))
-                raw_warnings = outcome.metadata.get("warnings", getattr(payload, "warnings", []))
-                warnings = (
-                    []
-                    if raw_warnings is None
-                    else [str(item) for item in raw_warnings]
-                    if isinstance(raw_warnings, (list, tuple))
-                    else [str(raw_warnings)]
-                )
-            if not summary:
-                summary_method = getattr(payload, "summary", None)
-                if callable(summary_method):
-                    try:
-                        summary = str(summary_method())
-                    except Exception:
-                        summary = ""
-            data = to_jsonable(payload)
+            with warnings.catch_warnings(record=True) as warning_records:
+                warnings.simplefilter("always")
+                with seeded_random(seed):
+                    outcome = plugin.analyze(project.matrix.data, **normalized_params)
+                payload = outcome.data if isinstance(outcome, AnalysisResult) else outcome
+                success = outcome.success if isinstance(outcome, AnalysisResult) else True
+                summary = ""
+                metadata_warnings: list[str] = []
+                if isinstance(outcome, AnalysisResult):
+                    summary = str(outcome.metadata.get("summary", ""))
+                    raw_warnings = outcome.metadata.get("warnings", getattr(payload, "warnings", []))
+                    metadata_warnings = (
+                        []
+                        if raw_warnings is None
+                        else [str(item) for item in raw_warnings]
+                        if isinstance(raw_warnings, (list, tuple))
+                        else [str(raw_warnings)]
+                    )
+                if not summary:
+                    summary_method = getattr(payload, "summary", None)
+                    if callable(summary_method):
+                        try:
+                            summary = str(summary_method())
+                        except Exception:
+                            summary = ""
+                data = {"artifact_type": "figure"} if isinstance(payload, Figure) else to_jsonable(payload)
         except Exception as exc:
             record = RunRecord(
                 run_id=run_id,
                 analysis=analysis,
                 status="failed",
                 summary="",
+                warnings=[str(item.message) for item in warning_records],
                 error={
                     "code": "analysis_failed",
                     "message": str(exc),
@@ -189,7 +228,7 @@ class AnalysisService:
                 finished_at=utc_now(),
                 duration_s=time.monotonic() - started_clock,
             )
-            self._write(working_root, record, traceback.format_exc())
+            self._write(working_root, record, traceback.format_exc(), started_clock=started_clock)
             raise AgentError("analysis_failed", str(exc), {"run_id": run_id}) from exc
 
         record = RunRecord(
@@ -198,7 +237,7 @@ class AnalysisService:
             status="succeeded" if success else "failed",
             summary=summary,
             data=data,
-            warnings=warnings,
+            warnings=[str(item.message) for item in warning_records] + metadata_warnings,
             payload=payload,
             error=None
             if success
@@ -217,17 +256,17 @@ class AnalysisService:
             duration_s=time.monotonic() - started_clock,
         )
         if not success:
-            self._write(working_root, record)
+            self._write(working_root, record, started_clock=started_clock)
             raise AgentError("analysis_failed", str(outcome.error), {"run_id": run_id})
         try:
-            self._write_success(working_root, record, payload, project.matrix)
+            self._write_success(working_root, record, payload, project.matrix, started_clock=started_clock)
         except AgentError as exc:
-            self._mark_failed(record, exc.code, str(exc))
-            self._write(working_root, record)
+            self._mark_failed(record, exc.code, str(exc), started_clock=started_clock)
+            self._write(working_root, record, started_clock=started_clock)
             raise
         except Exception as exc:
-            self._mark_failed(record, "artifact_failed", str(exc))
-            self._write(working_root, record)
+            self._mark_failed(record, "artifact_failed", str(exc), started_clock=started_clock)
+            self._write(working_root, record, started_clock=started_clock)
             raise AgentError("artifact_failed", str(exc), {"run_id": run_id}) from exc
         return record
 
@@ -237,6 +276,18 @@ class AnalysisService:
         steps: list[dict[str, Any]],
         seed: int | None = None,
         on_record: Callable[[RunRecord], None] | None = None,
+        *,
+        lock_held: bool = False,
+    ) -> list[RunRecord]:
+        with self._snapshot_access(working_root, lock_held):
+            return self._run_workflow(working_root, steps, seed, on_record)
+
+    def _run_workflow(
+        self,
+        working_root: Path,
+        steps: list[dict[str, Any]],
+        seed: int | None,
+        on_record: Callable[[RunRecord], None] | None,
     ) -> list[RunRecord]:
         if not isinstance(steps, list):
             raise AgentError("invalid_workflow", "Workflow steps must be a list")
@@ -248,7 +299,7 @@ class AnalysisService:
             plugin = self.catalog.registry.get(step["analysis"])
             if plugin is None:
                 raise AgentError("analysis_not_found", f"Unknown analysis: {step['analysis']}")
-            self._validate_parameters(plugin, step.get("params", {}))
+            self._validate_parameters(plugin, step.get("params", {}), seed)
         try:
             recipe_steps = to_jsonable(steps)
         except AgentError as exc:
@@ -261,16 +312,24 @@ class AnalysisService:
         )
         records: list[RunRecord] = []
         for step in steps:
-            record = self.run(working_root, step["analysis"], step.get("params", {}), seed)
+            record = self.run(working_root, step["analysis"], step.get("params", {}), seed, lock_held=True)
             records.append(record)
             if on_record is not None:
                 on_record(record)
         return records
 
     @staticmethod
-    def _mark_failed(record: RunRecord, code: str, message: str) -> None:
-        record.status = "failed"
+    def _finalize_timing(record: RunRecord, started_clock: float) -> None:
         record.finished_at = utc_now()
+        record.duration_s = time.monotonic() - started_clock
+
+    @classmethod
+    def _mark_failed(cls, record: RunRecord, code: str, message: str, started_clock: float | None = None) -> None:
+        record.status = "failed"
+        if started_clock is not None:
+            cls._finalize_timing(record, started_clock)
+        else:
+            record.finished_at = utc_now()
         record.error = {
             "code": code,
             "message": message,
@@ -315,8 +374,32 @@ class AnalysisService:
             (matrix_relative, dumps_canonical(matrix).encode("utf-8")),
         ]
 
-    def _write(self, working_root: Path, record: RunRecord, failure_log: str | None = None) -> None:
+    def _publish_timing_update(
+        self,
+        store: ProjectStore,
+        record: RunRecord,
+        result_relative: Path,
+        manifest_relative: Path,
+        artifacts: list[dict[str, Any]],
+        started_clock: float,
+    ) -> None:
+        self._finalize_timing(record, started_clock)
+        result_bytes = dumps_canonical(record.to_dict()).encode("utf-8")
+        artifacts[0]["sha256"] = sha256_bytes(result_bytes)
+        manifest_bytes = dumps_canonical(self._manifest_payload(record, artifacts)).encode("utf-8")
+        publish_files(store.root, [(result_relative, result_bytes), (manifest_relative, manifest_bytes)])
+
+    def _write(
+        self,
+        working_root: Path,
+        record: RunRecord,
+        failure_log: str | None = None,
+        *,
+        started_clock: float | None = None,
+    ) -> None:
         store = ProjectStore(working_root)
+        if started_clock is not None:
+            self._finalize_timing(record, started_clock)
         result_relative = Path("results") / f"{record.run_id}.json"
         result_bytes = dumps_canonical(record.to_dict()).encode("utf-8")
         artifacts = [{"path": result_relative.as_posix(), "kind": "result", "sha256": sha256_bytes(result_bytes)}]
@@ -337,6 +420,8 @@ class AnalysisService:
             )
         )
         publish_files(store.root, entries)
+        if started_clock is not None:
+            self._publish_timing_update(store, record, result_relative, manifest_relative, artifacts, started_clock)
 
     def _write_success(
         self,
@@ -344,19 +429,28 @@ class AnalysisService:
         record: RunRecord,
         payload: Any,
         matrix: DataMatrix,
+        *,
+        started_clock: float | None = None,
     ) -> None:
         store = ProjectStore(working_root)
         staging_parent = checked_output_path(store.root, ".paleoast")
         staging_parent.mkdir(parents=True, exist_ok=True)
         staging_root = Path(tempfile.mkdtemp(prefix=f".run-{record.run_id}-", dir=staging_parent))
         try:
-            artifacts = ArtifactService().save(
-                store.root,
-                record,
-                payload,
-                matrix,
-                staging_root=staging_root,
-            )
+            with warnings.catch_warnings(record=True) as artifact_warning_records:
+                warnings.simplefilter("always")
+                try:
+                    artifacts = ArtifactService().save(
+                        store.root,
+                        record,
+                        payload,
+                        matrix,
+                        staging_root=staging_root,
+                    )
+                finally:
+                    record.warnings.extend(str(item.message) for item in artifact_warning_records)
+            if started_clock is not None:
+                self._finalize_timing(record, started_clock)
             result_relative = Path("results") / f"{record.run_id}.json"
             result_bytes = dumps_canonical(record.to_dict()).encode("utf-8")
             manifest_artifacts = [
@@ -380,5 +474,9 @@ class AnalysisService:
                 )
             )
             publish_files(store.root, entries)
+            if started_clock is not None:
+                self._publish_timing_update(
+                    store, record, result_relative, manifest_relative, manifest_artifacts, started_clock
+                )
         finally:
             shutil.rmtree(staging_root, ignore_errors=True)

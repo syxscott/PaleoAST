@@ -43,6 +43,7 @@ full = [
     "xlrd>=2.0.2",
 ]
 dev = [
+    "setuptools>=68.0",
     "pytest>=7.4.4",
     "pytest-cov>=7.1.0",
     "mypy>=1.20.2",

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import tempfile
@@ -82,8 +83,67 @@ class PatchService:
         return patch
 
     @staticmethod
+    def _patch_path(root: Path, patch_id: str) -> Path:
+        if not isinstance(patch_id, str) or not _SAFE_ID.fullmatch(patch_id):
+            raise AgentError("invalid_identifier", "Invalid patch identifier")
+        return checked_output_path(root, Path("patches") / f"{patch_id}.json")
+
+    @staticmethod
+    def patch_hash(project_root: Path, patch_id: str) -> str:
+        root = ProjectStore(project_root).root
+        patch_path = PatchService._patch_path(root, patch_id)
+        try:
+            return hash_file(patch_path)
+        except FileNotFoundError as exc:
+            raise AgentError("patch_not_found", f"Unknown patch: {patch_id}") from exc
+
+    @staticmethod
+    def _verify_patch_hash(root: Path, patch_id: str, expected_hash: str | None) -> None:
+        if expected_hash is None:
+            return
+        try:
+            actual_hash = PatchService.patch_hash(root, patch_id)
+        except AgentError as exc:
+            if exc.code != "patch_not_found":
+                raise
+            actual_hash = None
+        if actual_hash != expected_hash:
+            raise AgentError(
+                "stale_approval",
+                "Patch changed after GUI approval",
+                {"expected_hash": expected_hash, "actual_hash": actual_hash},
+            )
+
+    @staticmethod
+    def _checked_change_path(root: Path, value: str) -> Path:
+        if is_protected_project_path(value):
+            raise AgentError("invalid_patch", "Patch cannot modify root infrastructure paths")
+        relative = safe_relative_path(value)
+        canonical = checked_project_path(root, relative)
+        canonical_relative = canonical.relative_to(root.resolve())
+        if is_protected_project_path(canonical_relative):
+            raise AgentError("invalid_patch", "Patch cannot modify root infrastructure paths")
+        return relative
+
+    @staticmethod
+    def _verify_backup_hash(
+        store: ProjectStore, backup_id: str, journal: dict[str, Any], expected_hash: str | None
+    ) -> None:
+        if expected_hash is None:
+            return
+        recorded_hash = journal.get("backup_hash")
+        actual_hash = SnapshotService(store).hash(backup_id)
+        if not _is_sha256(recorded_hash) or recorded_hash != expected_hash or actual_hash != expected_hash:
+            raise AgentError(
+                "stale_approval",
+                "Backup snapshot changed after GUI approval",
+                {"expected_hash": expected_hash, "actual_hash": actual_hash},
+            )
+
+    @staticmethod
     def preview(project_root: Path, patch_id: str) -> dict[str, Any]:
         store = ProjectStore(project_root)
+        patch_hash = PatchService.patch_hash(store.root, patch_id)
         patch = PatchService._load(store.root, patch_id)
         runs: list[dict[str, Any]] = []
         figures: list[str] = []
@@ -113,6 +173,7 @@ class PatchService:
             "base_snapshot_id": patch["base_snapshot_id"],
             "working_snapshot_id": patch["working_snapshot_id"],
             "base_hash": patch["base_hash"],
+            "patch_hash": patch_hash,
             "changes": patch["changes"],
             "runs": runs,
             "figures": figures,
@@ -152,10 +213,16 @@ class PatchService:
         return {"valid": True, "patch_id": patch_id, "current_hash": actual_hash}
 
     @staticmethod
-    def apply(project_root: Path, patch_id: str, approval_id: str) -> dict[str, Any]:
+    def apply(
+        project_root: Path,
+        patch_id: str,
+        approval_id: str,
+        expected_patch_hash: str | None = None,
+    ) -> dict[str, Any]:
         if not isinstance(approval_id, str) or not approval_id.strip():
             raise AgentError("approval_required", "GUI approval is required before applying a patch")
         store = ProjectStore(project_root)
+        PatchService._verify_patch_hash(store.root, patch_id, expected_patch_hash)
         patch = PatchService._load(store.root, patch_id)
         PatchService.validate(store.root, patch_id)
         transaction = Path(tempfile.mkdtemp(prefix=f".{store.root.name}-agent-", dir=store.root.parent))
@@ -166,8 +233,9 @@ class PatchService:
         committed = False
         backup_created = False
         try:
-            SnapshotService(store).create(backup_id)
+            backup = SnapshotService(store).create(backup_id)
             backup_created = True
+            backup_hash = backup["hash"]
             shutil.copytree(store.root, staging, symlinks=True)
             ensure_tree_within_root(staging)
             working = checked_project_path(store.root, Path("snapshots") / patch["working_snapshot_id"])
@@ -179,9 +247,7 @@ class PatchService:
                 key=lambda change: change["path"],
             )
             for change in ordered_changes:
-                if is_protected_project_path(change["path"]):
-                    raise AgentError("invalid_patch", "Patch cannot modify root infrastructure paths")
-                relative = safe_relative_path(change["path"])
+                relative = PatchService._checked_change_path(staging, change["path"])
                 destination = PatchService._transaction_destination(staging, relative)
                 if change["op"] == "delete":
                     PatchService._remove_path(destination)
@@ -202,10 +268,12 @@ class PatchService:
                 "patch_id": patch_id,
                 "approval_id": approval_id,
                 "backup_snapshot": backup_id,
+                "backup_hash": backup_hash,
                 "status": "applying",
             }
             ProjectStore(staging).write_json_at(".paleoast/apply-journal.json", journal)
             PatchService.validate(store.root, patch_id, store.hash())
+            PatchService._verify_patch_hash(store.root, patch_id, expected_patch_hash)
             PatchService._swap(store.root, staging, old_root)
             journal["status"] = "applied"
             ProjectStore(store.root).write_json_at(".paleoast/apply-journal.json", journal)
@@ -283,7 +351,12 @@ class PatchService:
             shutil.rmtree(failed_root)
 
     @staticmethod
-    def rollback(project_root: Path, patch_id: str, approval_id: str) -> dict[str, Any]:
+    def rollback(
+        project_root: Path,
+        patch_id: str,
+        approval_id: str,
+        expected_backup_hash: str | None = None,
+    ) -> dict[str, Any]:
         if not isinstance(approval_id, str) or not approval_id.strip():
             raise AgentError("approval_required", "GUI approval is required before rollback")
         store = ProjectStore(project_root)
@@ -308,6 +381,7 @@ class PatchService:
         backup = checked_project_path(store.root, Path("snapshots") / backup_id)
         if not backup.is_dir():
             raise AgentError("backup_missing", "Rollback snapshot is missing")
+        PatchService._verify_backup_hash(store, backup_id, journal, expected_backup_hash)
         ensure_tree_within_root(store.root)
         current_project = store.load()
         transaction = Path(tempfile.mkdtemp(prefix=f".{store.root.name}-rollback-", dir=store.root.parent))
@@ -336,6 +410,7 @@ class PatchService:
             journal["rollback_approval_id"] = approval_id
             journal["status"] = "rolled_back"
             ProjectStore(staging).write_json_at(".paleoast/apply-journal.json", journal)
+            PatchService._verify_backup_hash(store, backup_id, journal, expected_backup_hash)
             PatchService._swap(store.root, staging, old_root)
             AuditLog(store.root).record("patch_rollback", "gui", "succeeded", {"patch_id": patch_id}, approval_id)
             committed = True
@@ -408,7 +483,7 @@ class PatchService:
     def _load(root: Path, patch_id: str) -> dict[str, Any]:
         if not isinstance(patch_id, str) or not _SAFE_ID.fullmatch(patch_id):
             raise AgentError("invalid_identifier", "Invalid patch identifier")
-        patch_path = checked_output_path(root, Path("patches") / f"{patch_id}.json")
+        patch_path = PatchService._patch_path(root, patch_id)
         try:
             text = patch_path.read_text(encoding="utf-8")
         except FileNotFoundError as exc:
@@ -436,26 +511,31 @@ class PatchService:
             raise AgentError("invalid_patch", "Patch hashes must be lowercase SHA-256 hex digests")
         if not isinstance(patch["changes"], list):
             raise AgentError("invalid_patch", "Patch changes must be a list")
-        seen_paths: list[tuple[str, str]] = []
+        seen_paths: list[tuple[str, str, str]] = []
         for change in patch["changes"]:
             if not isinstance(change, dict) or not {"op", "path", "sha256"} <= set(change):
                 raise AgentError("invalid_patch", "Each patch change must include op, path, and sha256")
             if not isinstance(change["op"], str) or change["op"] not in _ALLOWED_OPS:
                 raise AgentError("invalid_patch", "Patch change operation is not supported")
-            if is_protected_project_path(change["path"]):
-                raise AgentError("invalid_patch", "Patch cannot modify root infrastructure paths")
-            relative = safe_relative_path(change["path"])
+            relative = PatchService._checked_change_path(root, change["path"])
             path_key = normalized_path_key(relative.as_posix())
-            for existing_key, existing_op in seen_paths:
+            for existing_key, existing_op, existing_path in seen_paths:
                 if path_key == existing_key:
-                    raise AgentError("invalid_patch", "Patch change paths must be unique")
+                    safe_case_rename = (
+                        os.name == "nt"
+                        and change["path"] != existing_path
+                        and {change["op"], existing_op} == {"add", "delete"}
+                        and sum(existing[0] == path_key for existing in seen_paths) == 1
+                    )
+                    if not safe_case_rename:
+                        raise AgentError("invalid_patch", "Patch change paths must be unique")
                 if (
                     change["op"] != "delete"
                     and existing_op != "delete"
                     and (path_key.startswith(existing_key + "/") or existing_key.startswith(path_key + "/"))
                 ):
                     raise AgentError("invalid_patch", "Patch file paths cannot conflict as file and directory")
-            seen_paths.append((path_key, change["op"]))
+            seen_paths.append((path_key, change["op"], change["path"]))
             if not _is_sha256(change["sha256"]):
                 raise AgentError("invalid_patch", "Patch change hashes must be lowercase SHA-256 hex digests")
         return patch
