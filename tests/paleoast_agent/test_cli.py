@@ -13,6 +13,9 @@ from setuptools import find_packages
 import paleoast_agent.cli as cli
 from models.data_matrix import DataMatrix
 from paleoast_agent.cli import main
+from paleoast_agent.errors import AgentError
+from paleoast_agent.job_store import JobStore
+from paleoast_agent.matrix_codec import encode_matrix
 from paleoast_agent.project import ProjectStore
 from paleoast_agent.snapshots import SnapshotService
 from tests.paleoast_agent.figure_artifact_fixture import assert_figure_artifacts_not_blank, figure_artifact_plugin
@@ -522,6 +525,9 @@ def test_catalog_describe_emits_analysis_details(tmp_path, capsys):
     assert detail["name"] == "pca"
     assert detail["parameters"]
     assert all({"name", "kind", "required", "default", "annotation"} <= set(item) for item in detail["parameters"])
+    assert detail["schema"]["type"] == "object"
+    assert detail["schema"]["additionalProperties"] is False
+    assert "n_components" in detail["schema"]["properties"]
 
 
 def test_catalog_describe_unknown_analysis_uses_argument_exit_code(capsys):
@@ -551,3 +557,121 @@ def test_agent_package_is_discoverable_for_non_editable_installs():
     )
 
     assert "paleoast_agent" in packages
+
+
+def test_analysis_run_timeout_uses_job_manager(tmp_path, capsys, monkeypatch):
+    work = make_working_project(tmp_path)
+    captured = {}
+
+    class FakeJobManager:
+        def __init__(self, root, **kwargs):
+            captured["root"] = root
+            captured["kwargs"] = kwargs
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def submit(self, working_id, analysis, params, seed, timeout_s=None):
+            captured.update(working_id=working_id, analysis=analysis, params=params, seed=seed, timeout_s=timeout_s)
+            return "job-1"
+
+        def wait(self, job_id):
+            raise AgentError("job_timeout", "timed out")
+
+    monkeypatch.setattr(cli, "JobManager", FakeJobManager)
+
+    exit_code = main(
+        [
+            "analysis",
+            "run",
+            "--root",
+            str(work.parent.parent),
+            "--work",
+            "agent_001",
+            "--analysis",
+            "pca",
+            "--timeout",
+            "0.1",
+        ]
+    )
+
+    assert exit_code == 1
+    assert_typed_error(capsys, "job_timeout")
+    assert captured["timeout_s"] == 0.1
+
+
+def test_job_commands_use_persisted_store(tmp_path, capsys):
+    root = make_project(tmp_path)
+    store = JobStore(root)
+    store.create("job-1", {"status": "running", "created_at": 1.0})
+
+    assert main(["job", "list", "--root", str(root), "--limit", "1"]) == 0
+    listed = json.loads(capsys.readouterr().out)
+    assert listed["total"] == 1
+    assert listed["items"][0]["job_id"] == "job-1"
+
+    assert main(["job", "status", "--root", str(root), "--id", "job-1"]) == 0
+    status = json.loads(capsys.readouterr().out)
+    assert status["status"] == "running"
+
+    assert main(["job", "cancel", "--root", str(root), "--id", "job-1"]) == 0
+    cancelled = json.loads(capsys.readouterr().out)
+    assert cancelled["status"] == "running"
+    assert (root / ".paleoast" / "jobs" / "job-1.cancel").is_file()
+
+
+def test_project_create_from_matrix_file_emits_summary(tmp_path, capsys):
+    root = tmp_path / "headless"
+    matrix_path = tmp_path / "matrix.json"
+    matrix_path.write_text(
+        json.dumps(encode_matrix(DataMatrix([[1.0, 2.0], [3.0, 4.0]], col_labels=["x", "y"]))),
+        encoding="utf-8",
+    )
+
+    exit_code = main(["project", "create", "--root", str(root), "--name", "headless", "--matrix", str(matrix_path)])
+
+    assert exit_code == 0
+    streams = capsys.readouterr()
+    assert streams.err == ""
+    payload = json.loads(streams.out)
+    assert payload["name"] == "headless"
+    assert payload["shape"] == [2, 2]
+    assert (root / "project.json").is_file()
+
+
+def test_project_import_alias_creates_project(tmp_path, capsys):
+    root = tmp_path / "imported"
+    matrix_path = tmp_path / "matrix.json"
+    matrix_path.write_text(
+        json.dumps(encode_matrix(DataMatrix([[5.0]], col_labels=["x"]))),
+        encoding="utf-8",
+    )
+
+    assert main(["project", "import", "--root", str(root), "--matrix", str(matrix_path)]) == 0
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["name"] == "imported"
+    assert payload["shape"] == [1, 1]
+
+
+def test_project_validate_reports_hash(tmp_path, capsys):
+    root = make_project(tmp_path)
+
+    assert main(["project", "validate", "--root", str(root)]) == 0
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["valid"] is True
+    assert len(payload["hash"]) == 64
+
+
+def test_cli_version_emits_json(capsys):
+    assert main(["--version"]) == 0
+
+    streams = capsys.readouterr()
+    assert streams.err == ""
+    payload = json.loads(streams.out)
+    assert payload["name"] == "paleoast-agent"
+    assert isinstance(payload["version"], str)

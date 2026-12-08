@@ -5,13 +5,14 @@ import builtins
 import hashlib
 import json
 import os
+import socket
 import subprocess
 import sys
 import textwrap
 import time
 import tomllib
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -21,6 +22,7 @@ import pytest
 import paleoast_agent.mcp as mcp_adapter
 from models.data_matrix import DataMatrix
 from paleoast_agent.analysis import AnalysisService
+from paleoast_agent.errors import AgentError
 from paleoast_agent.jsoncodec import dumps_canonical
 from paleoast_agent.matrix_codec import encode_matrix
 from paleoast_agent.project import ProjectStore
@@ -30,6 +32,8 @@ from tests.paleoast_agent.job_worker_fixture import sleep_worker
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 EXPECTED_TOOLS = {
     "project_inspect",
+    "project_create",
+    "project_validate",
     "data_summary",
     "catalog_list",
     "catalog_describe",
@@ -39,6 +43,8 @@ EXPECTED_TOOLS = {
     "workflow_run",
     "job_status",
     "job_cancel",
+    "job_list",
+    "run_list",
     "artifact_read",
     "result_read",
     "patch_create",
@@ -46,6 +52,10 @@ EXPECTED_TOOLS = {
     "patch_request_apply",
     "patch_request_rollback",
     "approval_status",
+    "analysis_run_wait",
+    "client_roots",
+    "plan_analysis",
+    "project_create_guided",
 }
 EXPECTED_RESOURCES = {
     "paleoast://project/summary",
@@ -54,6 +64,13 @@ EXPECTED_RESOURCES = {
     "paleoast://project/runs",
 }
 EXPECTED_TEMPLATES = {
+    "paleoast://projects/{project_id}/project/summary",
+    "paleoast://projects/{project_id}/project/schema",
+    "paleoast://projects/{project_id}/project/data",
+    "paleoast://projects/{project_id}/project/runs",
+    "paleoast://projects/{project_id}/snapshot/{snapshot_id}/results",
+    "paleoast://projects/{project_id}/snapshot/{snapshot_id}/result/{run_id}",
+    "paleoast://projects/{project_id}/snapshot/{snapshot_id}/artifact/{artifact_path}",
     "paleoast://snapshot/{snapshot_id}/results",
     "paleoast://snapshot/{snapshot_id}/result/{run_id}",
     "paleoast://snapshot/{snapshot_id}/artifact/{artifact_path}",
@@ -378,6 +395,418 @@ def test_tool_agent_errors_are_structured_and_audited(server: Any, project_root:
     assert audit["status"] == "failed"
 
 
+def test_project_create_tool_initializes_empty_root_when_allowed(tmp_path: Path, sdk_available: None):
+    root = tmp_path / "headless-mcp"
+    root.mkdir()
+    instance = mcp_adapter.build_server(root, allow_create=True)
+    try:
+        created = call_tool(
+            instance,
+            "project_create",
+            {"name": "headless-mcp", "matrix": encode_matrix(DataMatrix([[1.0, 2.0]], col_labels=["x", "y"]))},
+        )
+        assert created["name"] == "headless-mcp"
+        assert created["shape"] == [1, 2]
+        assert call_tool(instance, "project_inspect")["name"] == "headless-mcp"
+    finally:
+        instance._paleoast_jobs.close()
+
+
+def test_project_create_tool_rejects_when_not_allowed(server: Any):
+    payload = call_tool(
+        server,
+        "project_create",
+        {"name": "blocked", "matrix": encode_matrix(DataMatrix([[1.0]], col_labels=["x"]))},
+    )
+
+    assert payload["error"]["code"] == "project_creation_disabled"
+
+
+def test_project_validate_tool_returns_hash(server: Any):
+    payload = call_tool(server, "project_validate")
+
+    assert payload["valid"] is True
+    assert len(payload["hash"]) == 64
+
+
+def test_tool_metadata_is_self_describing(server: Any):
+    tools = {tool.name: tool for tool in asyncio.run(server.list_tools())}
+
+    assert tools["analysis_run"].description
+    assert tools["analysis_run"].annotations is not None
+    assert tools["project_inspect"].annotations.readOnlyHint is True
+    assert tools["patch_request_apply"].annotations.destructiveHint is True
+
+
+def test_job_list_tool_uses_persisted_store(server: Any, project_root: Path) -> None:
+    from paleoast_agent.job_store import JobStore
+
+    JobStore(project_root).create("job-1", {"status": "succeeded", "created_at": 1.0, "result": {"value": 1}})
+
+    payload = call_tool(server, "job_list", {"limit": 1, "offset": 0})
+
+    assert payload["total"] == 1
+    assert payload["items"][0]["job_id"] == "job-1"
+
+
+def test_run_list_tool_paginates(server: Any, project_root: Path) -> None:
+    for index in range(3):
+        write_run(project_root, f"run_{index}")
+
+    payload = call_tool(server, "run_list", {"limit": 2, "offset": 0})
+
+    assert payload["total"] == 3
+    assert len(payload["items"]) == 2
+    assert payload["next_offset"] == 2
+
+
+def test_run_list_checks_result_paths_against_project_root(
+    server: Any, project_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write_run(project_root)
+    checked: list[tuple[Path, Path]] = []
+    original = mcp_adapter.checked_project_path
+
+    def record_checked_path(root: Path, relative: str | Path) -> Path:
+        checked.append((Path(root), Path(relative)))
+        return original(root, relative)
+
+    monkeypatch.setattr(mcp_adapter, "checked_project_path", record_checked_path)
+
+    payload = call_tool(server, "run_list")
+
+    assert payload["items"][0]["run_id"] == "run_001"
+    assert (project_root.resolve(), Path("results") / "run_001.json") in checked
+
+
+@pytest.mark.parametrize("outside_project", [True, False], ids=["outside", "inside"])
+def test_run_list_rejects_symlinked_results(
+    server: Any,
+    project_root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    outside_project: bool,
+) -> None:
+    write_run(project_root, "run_target")
+    if outside_project:
+        target = tmp_path / "outside.json"
+        target.write_text(dumps_canonical({"run_id": "outside", "summary": "outside-secret"}), encoding="utf-8")
+    else:
+        target = project_root / "results" / "run_target.json"
+    link = project_root / "results" / "run_link.json"
+    try:
+        link.symlink_to(target)
+    except OSError:
+        original = mcp_adapter.checked_project_path
+
+        def reject_link(root: Path, relative: str | Path) -> Path:
+            if Path(relative).name == link.name:
+                raise AgentError("path_escape", "Run result must not be a symbolic link")
+            return original(root, relative)
+
+        monkeypatch.setattr(mcp_adapter, "checked_project_path", reject_link)
+
+    payload = call_tool(server, "run_list")
+
+    assert payload["error"]["code"] == "path_escape"
+    assert "outside-secret" not in json.dumps(payload)
+
+
+def test_run_list_reports_result_read_oserror_as_structured_error(
+    server: Any, project_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write_run(project_root)
+    result_path = project_root / "results" / "run_001.json"
+    original = Path.read_text
+
+    def fail_result_read(path: Path, *args: Any, **kwargs: Any) -> str:
+        if path == result_path:
+            raise OSError("simulated read failure")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", fail_result_read)
+
+    payload = call_tool(server, "run_list")
+
+    assert payload["error"]["code"] == "invalid_run_record"
+
+
+def test_wire_run_list_invalid_utf8_is_structured(project_root: Path, sdk_available: None) -> None:
+    result_path = project_root / "results" / "run_001.json"
+    result_path.parent.mkdir(parents=True, exist_ok=True)
+    result_path.write_bytes(b"\xff\xfe")
+
+    async def scenario() -> None:
+        async with wire_session(project_root) as session:
+            result = await session.call_tool("run_list", {})
+
+            assert result.structuredContent is not None
+            assert result.structuredContent["error"]["code"] == "invalid_run_record"
+            text_payloads = [json.loads(item.text) for item in result.content if hasattr(item, "text")]
+            assert result.structuredContent in text_payloads
+
+    asyncio.run(scenario())
+
+
+def test_run_resources_reject_unbounded_lists(server: Any, project_root: Path) -> None:
+    from mcp.server.fastmcp.exceptions import ResourceError
+
+    for index in range(101):
+        write_run(project_root, f"run_{index}")
+
+    with pytest.raises(ResourceError) as caught:
+        read_resource(server, "paleoast://project/runs")
+
+    assert error_envelope(str(caught.value))["code"] == "resource_too_large"
+
+
+def test_http_transport_requires_token_for_non_loopback(project_root: Path, capsys) -> None:
+    exit_code = mcp_adapter.main(
+        [
+            "--project",
+            str(project_root),
+            "--transport",
+            "streamable-http",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "8765",
+            "--allowed-host",
+            "example.test:*",
+        ]
+    )
+
+    assert exit_code == 2
+    assert "require a token" in capsys.readouterr().err
+
+
+def test_http_transport_passes_auth_config_to_server(project_root: Path, monkeypatch) -> None:
+    captured = {}
+
+    class FakeServer:
+        _paleoast_jobs = type("Jobs", (), {"close": lambda self: None})()
+
+        def run(self, transport):
+            captured["transport"] = transport
+
+    def fake_build_server(root, *, allow_create=False, http_config=None):
+        captured["allow_create"] = allow_create
+        captured["http_config"] = http_config
+        return FakeServer()
+
+    monkeypatch.setattr(mcp_adapter, "build_server", fake_build_server)
+
+    exit_code = mcp_adapter.main(
+        [
+            "--project",
+            str(project_root),
+            "--transport",
+            "streamable-http",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "8765",
+            "--auth-token",
+            "test-token",
+            "--public-url",
+            "https://paleoast.example/mcp",
+        ]
+    )
+
+    assert exit_code == 0
+    assert captured["transport"] == "streamable-http"
+    assert captured["http_config"].token == "test-token"
+    assert captured["http_config"].public_url == "https://paleoast.example/mcp"
+    assert captured["http_config"].allowed_hosts
+
+
+@contextmanager
+def running_http_server(
+    project_root: Path,
+    transport: str,
+    *,
+    host: str = "127.0.0.1",
+    extra_args: tuple[str, ...] = (),
+) -> Iterator[tuple[int, subprocess.Popen[str]]]:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+
+    process = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "paleoast_agent.mcp",
+            "--project",
+            str(project_root),
+            "--transport",
+            transport,
+            "--host",
+            host,
+            "--port",
+            str(port),
+            *extra_args,
+        ],
+        cwd=PROJECT_ROOT,
+        env={**os.environ, "PYTHONPATH": os.environ.get("PYTHONPATH", ""), "PALEOAST_MCP_TOKEN": "wire-token"},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        deadline = time.monotonic() + 15.0
+        while True:
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                    break
+            except OSError:
+                if process.poll() is not None or time.monotonic() >= deadline:
+                    process.terminate()
+                    stdout, stderr = process.communicate(timeout=10)
+                    raise AssertionError(f"MCP HTTP server did not start: {stdout}\n{stderr}")
+                time.sleep(0.05)
+        yield port, process
+    finally:
+        process.terminate()
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=10)
+
+
+def test_streamable_http_wire_requires_and_accepts_bearer_token(project_root: Path) -> None:
+    import httpx
+    from mcp.client.session import ClientSession
+    from mcp.client.streamable_http import streamable_http_client
+
+    with running_http_server(project_root, "streamable-http") as (port, _):
+
+        async def scenario() -> None:
+            async with httpx.AsyncClient(trust_env=False) as unauthorized_client:
+                response = await unauthorized_client.get(f"http://127.0.0.1:{port}/mcp")
+                assert response.status_code == 401
+                auth_headers = {"Authorization": "Bearer wire-token"}
+                bad_host = await unauthorized_client.get(
+                    f"http://127.0.0.1:{port}/mcp", headers={**auth_headers, "Host": "evil.test"}
+                )
+                assert bad_host.status_code == 421
+                bad_origin = await unauthorized_client.get(
+                    f"http://127.0.0.1:{port}/mcp", headers={**auth_headers, "Origin": "http://evil.test"}
+                )
+                assert bad_origin.status_code == 403
+
+            async with (
+                httpx.AsyncClient(headers={"Authorization": "Bearer wire-token"}, trust_env=False) as http_client,
+                streamable_http_client(f"http://127.0.0.1:{port}/mcp", http_client=http_client) as (
+                    read_stream,
+                    write_stream,
+                    _,
+                ),
+                ClientSession(read_stream, write_stream) as session,
+            ):
+                await session.initialize()
+                tools = await session.list_tools()
+                assert "project_inspect" in {tool.name for tool in tools.tools}
+
+        asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "localhost", "[::1]"])
+def test_streamable_http_accepts_bare_loopback_host_and_origin(project_root: Path, host: str) -> None:
+    import httpx
+
+    with running_http_server(project_root, "streamable-http") as (port, _):
+
+        async def scenario() -> None:
+            async with httpx.AsyncClient(trust_env=False) as client:
+                response = await client.get(
+                    f"http://127.0.0.1:{port}/mcp",
+                    headers={
+                        "Authorization": "Bearer wire-token",
+                        "Host": host,
+                        "Origin": f"http://{host}",
+                    },
+                )
+                assert response.status_code == 406
+
+        asyncio.run(scenario())
+
+
+def test_streamable_http_wildcard_without_public_url_omits_resource_metadata(project_root: Path) -> None:
+    import httpx
+
+    with running_http_server(
+        project_root,
+        "streamable-http",
+        host="0.0.0.0",
+        extra_args=("--allowed-host", "127.0.0.1:*"),
+    ) as (port, _):
+
+        async def scenario() -> None:
+            async with httpx.AsyncClient(trust_env=False) as client:
+                response = await client.get(f"http://127.0.0.1:{port}/mcp")
+                assert response.status_code == 401
+                assert "resource_metadata" not in response.headers.get("www-authenticate", "")
+                metadata = await client.get(f"http://127.0.0.1:{port}/.well-known/oauth-protected-resource")
+                assert metadata.status_code == 404
+
+        asyncio.run(scenario())
+
+
+def test_streamable_http_wildcard_public_url_drives_resource_metadata(project_root: Path) -> None:
+    import httpx
+
+    public_url = "https://paleoast.example/mcp"
+    with running_http_server(
+        project_root,
+        "streamable-http",
+        host="0.0.0.0",
+        extra_args=("--allowed-host", "127.0.0.1:*", "--public-url", public_url),
+    ) as (port, _):
+
+        async def scenario() -> None:
+            async with httpx.AsyncClient(trust_env=False) as client:
+                response = await client.get(f"http://127.0.0.1:{port}/mcp")
+                assert response.status_code == 401
+                metadata_url = "https://paleoast.example/.well-known/oauth-protected-resource/mcp"
+                assert f'resource_metadata="{metadata_url}"' in response.headers["www-authenticate"]
+                metadata = await client.get(f"http://127.0.0.1:{port}/.well-known/oauth-protected-resource/mcp")
+                assert metadata.status_code == 200
+                assert metadata.json()["resource"] == public_url
+                assert metadata.json()["authorization_servers"] == [public_url]
+
+        asyncio.run(scenario())
+
+
+def test_sse_wire_requires_and_accepts_bearer_token(project_root: Path) -> None:
+    import httpx
+    from mcp.client.session import ClientSession
+    from mcp.client.sse import sse_client
+
+    with running_http_server(project_root, "sse") as (port, _):
+
+        async def scenario() -> None:
+            async with httpx.AsyncClient(trust_env=False) as unauthorized_client:
+                response = await unauthorized_client.get(f"http://127.0.0.1:{port}/sse")
+                assert response.status_code == 401
+
+            async with (
+                sse_client(
+                    f"http://127.0.0.1:{port}/sse",
+                    headers={"Authorization": "Bearer wire-token"},
+                    timeout=5,
+                    sse_read_timeout=10,
+                ) as (read_stream, write_stream),
+                ClientSession(read_stream, write_stream) as session,
+            ):
+                await session.initialize()
+                tools = await session.list_tools()
+                assert "project_inspect" in {tool.name for tool in tools.tools}
+
+        asyncio.run(scenario())
+
+
 def test_tool_unexpected_errors_are_not_swallowed(server: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     def fail_summary(project_store: ProjectStore) -> dict[str, Any]:
         raise RuntimeError("unexpected failure")
@@ -595,7 +1024,7 @@ def test_wire_discovers_catalog_describe_and_timeout_arguments(project_root: Pat
 def test_agent_extra_and_console_script_are_registered() -> None:
     pyproject = tomllib.loads((PROJECT_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
 
-    assert pyproject["project"]["optional-dependencies"]["agent"] == ["mcp>=1.26,<2"]
+    assert pyproject["project"]["optional-dependencies"]["agent"] == ["mcp>=1.26,<2", "PyJWT[crypto]>=2.10,<3"]
     assert pyproject["project"]["scripts"]["paleoast-agent-mcp"] == "paleoast_agent.mcp:main"
 
 
@@ -616,7 +1045,7 @@ def test_main_runs_stdio_and_closes_job_manager(project_root: Path, monkeypatch:
             calls.append((project_root, transport))
 
     fake_server = FakeServer()
-    monkeypatch.setattr(mcp_adapter, "build_server", lambda root: fake_server)
+    monkeypatch.setattr(mcp_adapter, "build_server", lambda root, **kwargs: fake_server)
 
     assert mcp_adapter.main(["--project", str(project_root)]) == 0
     assert calls == [(project_root.resolve(), "stdio")]

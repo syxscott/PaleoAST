@@ -14,7 +14,7 @@ The integration provides:
 - Immutable base snapshots and separate working copies for Agent analysis.
 - A typed catalog of PaleoAST analyses, with parameter validation and optional
   random seeds.
-- JSON command-line access and a local stdio MCP server.
+- JSON command-line access and MCP transports over stdio, Streamable HTTP, or SSE.
 - Patch previews with file operations, hashes, run summaries, warnings, and
   figure thumbnails.
 - GUI-approved patch apply and rollback, with audit records and transaction
@@ -59,6 +59,12 @@ It does **not**:
    select the same patch, and confirm. PaleoAST restores the pre-apply project
    and reloads its matrix and cached results.
 
+Approval transactions and their audit/project IO run on a Bridge worker thread,
+so the window stays responsive. The preview closes only after a successful
+apply. Project rebind/export is rejected while an approval transaction is in
+progress; if the GUI data changes during the transaction, the project update is
+not pushed over those edits.
+
 The GUI Bridge listens only on loopback at an OS-assigned port. While a project
 is bound, `agent-bridge.json` in that project contains the connection address
 and a secret token. Do not share or commit this file. Closing the GUI removes
@@ -74,7 +80,17 @@ python -m pip install ".[agent]"
 
 The CLI writes one JSON result to stdout. Typed errors are written as JSON to
 stderr. Exit code `0` means success, `2` means invalid arguments or input, and
-`1` means an execution/tool failure.
+`1` means an execution/tool failure. Use `paleoast-agent --help` for the full
+command tree or `paleoast-agent --version` for the installed package version.
+
+Create a project without the GUI from a PaleoAST matrix JSON file. `import` is an
+alias whose project name defaults to the destination directory name:
+
+```bash
+paleoast-agent project create --root /path/to/new-project --name demo --matrix /path/to/matrix.json
+paleoast-agent project import --root /path/to/imported-project --matrix /path/to/matrix.json
+paleoast-agent project validate --root /path/to/project
+```
 
 Inspect a project and list available analyses:
 
@@ -96,6 +112,18 @@ optional:
 
 ```bash
 paleoast-agent analysis run --root /path/to/project --work agent_001 --analysis pca --params '{"n_components": 2}' --seed 123
+```
+
+Pass `--timeout SECONDS` to run through the persistent Job manager. The command
+still waits for completion, but the job record can be inspected or cancelled
+from another terminal:
+
+```bash
+paleoast-agent analysis run --root /path/to/project --work agent_001 --analysis pca --params '{"n_components": 2}' --timeout 300
+paleoast-agent job list --root /path/to/project --limit 20 --offset 0
+paleoast-agent job status --root /path/to/project --id JOB_ID
+paleoast-agent job cancel --root /path/to/project --id JOB_ID
+paleoast-agent job wait --root /path/to/project --id JOB_ID --timeout 300
 ```
 
 Run a recipe from inside the working snapshot. The recipe must be an object
@@ -126,7 +154,32 @@ Snapshot, patch, and run identifiers must be short safe path segments: start
 with a letter or digit, then use letters, digits, `_`, or `-` (maximum 64
 characters).
 
-## 4. MCP stdio
+Manage a standalone multi-project registry without starting the GUI or MCP
+server. Registry paths are independent of any project; registered roots must
+already exist:
+
+```bash
+paleoast-agent registry add --registry /path/to/projects.json --id demo --root /path/to/project --name "Demo project"
+paleoast-agent registry list --registry /path/to/projects.json
+paleoast-agent registry resolve --registry /path/to/projects.json --id demo
+paleoast-agent registry remove --registry /path/to/projects.json --id demo
+```
+
+Verify a stored run against a baseline run, or export the exact installed
+Python distribution versions for later reproduction:
+
+```bash
+paleoast-agent repro verify --root /path/to/project --run RUN_ID --baseline BASELINE_RUN_ID --rtol 1e-7 --atol 1e-12
+paleoast-agent repro export-lock --output /path/to/environment-lock.json
+python scripts/repro_matrix.py
+```
+
+The verifier ignores run identity, timestamps, durations, artifact ordering,
+and byte-level artifact hashes, while comparing semantic manifest/result
+values with explicit numeric tolerances. It reports environment, artifact,
+result, and semantic differences separately.
+
+## 4. MCP transports
 
 Install the `agent` extra and launch the server with an absolute project path:
 
@@ -147,13 +200,67 @@ typical stdio server configuration is:
 
 Do not run the server interactively for normal use, and do not treat its
 stdout as a log channel; it is the MCP wire stream. The declared optional
-dependency is exactly `mcp>=1.26,<2`.
+dependencies are `mcp>=1.26,<2` and `PyJWT[crypto]>=2.10,<3`.
+
+### Streamable HTTP and SSE
+
+Use `--transport streamable-http` for the `/mcp` endpoint or `--transport sse`
+for the legacy `/sse` endpoint. Both default to `127.0.0.1:8000`:
+
+```bash
+paleoast-agent-mcp --project /path/to/project --transport streamable-http --host 127.0.0.1 --port 8000
+paleoast-agent-mcp --project /path/to/project --transport sse --host 127.0.0.1 --port 8000
+```
+
+Set `PALEOAST_MCP_TOKEN` to require a static Bearer token. The environment
+variable is preferred because `--auth-token` can expose the token in process
+listings. A non-loopback bind address requires both a token and at least one
+`--allowed-host` value; repeat `--allowed-host` and `--allowed-origin` as needed.
+Loopback defaults allow only local Host/Origin values and enable DNS-rebinding
+protection; both bare loopback values (default ports) and explicit ports are
+accepted. The built-in listener speaks plain HTTP, so use a TLS reverse proxy
+or a trusted private network for remote deployments.
+
+For a remote deployment, set `--public-url` to the absolute HTTP(S) URL clients
+actually use, for example `https://paleoast.example/mcp`, and set
+`--allowed-host` to the public Host. That URL is advertised in
+protected-resource metadata. When binding to `0.0.0.0` or `::` without
+`--public-url`, metadata discovery is disabled and 401 responses omit
+`resource_metadata`; Bearer authentication remains required.
+
+For OIDC/JWT authentication, configure an issuer and audience instead of a
+static token. The verifier accepts asymmetric JWT algorithms only, validates
+issuer/audience/expiry/not-before, caches and rotates JWKS on unknown `kid`,
+and enforces any required scopes. Issuer and JWKS URLs must use HTTPS except
+on loopback hosts:
+
+```bash
+paleoast-agent-mcp --project /path/to/project --transport streamable-http \
+  --host 0.0.0.0 --port 8000 --public-url https://paleoast.example/mcp \
+  --allowed-host paleoast.example --oidc-issuer https://idp.example/realms/paleoast \
+  --oidc-audience paleoast-agent --oidc-scope analysis:read --oidc-scope analysis:run
+```
+
+TLS can be terminated directly by the listener with `--tls-cert` and
+`--tls-key`, or by a trusted reverse proxy. HTTP listeners also expose an
+unauthenticated liveness endpoint at `/healthz` and Prometheus counters at
+`/metrics` (override with `--metrics-path`). `--rate-limit N` enables a
+per-client-IP token bucket of N requests/minute; `--rate-limit-burst`
+controls the burst size and defaults to N. Health and metrics routes are not
+rate limited. The limiter and counters are process-local, so use a proxy or
+external metrics stack for multi-process deployments.
+
+To create a project through MCP, start an empty destination with
+`--allow-create` and call `project_create`. Without that flag the tool returns
+`project_creation_disabled`.
 
 ### Tools
 
 | Tool | Arguments | Purpose |
 |---|---|---|
 | `project_inspect` | none | Project name, revision, shape, label previews, and run count. |
+| `project_create` | `name`, `matrix` | Create a project from a matrix payload when started with `--allow-create`. |
+| `project_validate` | none | Validate the bound project and return its content hash and summary. |
 | `data_summary` | none | Project summary plus metadata counts. |
 | `catalog_list` | none | Available analysis names, categories, and descriptions. |
 | `catalog_describe` | `name` | Analysis category, description, and parameter schema. |
@@ -163,13 +270,24 @@ dependency is exactly `mcp>=1.26,<2`.
 | `workflow_run` | `working_snapshot_id`, `steps`, optional `seed`, `timeout_s` | Start a background recipe and return `job_id`; timeout is a positive finite number of seconds. |
 | `job_status` | `job_id` | Poll status, progress, result summaries, or typed errors. |
 | `job_cancel` | `job_id` | Request cancellation and return the resulting status. |
+| `job_list` | optional `limit`, `offset` | List persisted jobs with bounded pagination. |
 | `artifact_read` | `working_snapshot_id`, `path` | Return artifact path, SHA-256, and resource URI. |
 | `result_read` | `working_snapshot_id`, `run_id` | Return a compact run record and resource URI. |
+| `run_list` | optional `working_snapshot_id`, `limit`, `offset` | List compact run records with pagination. |
 | `patch_create` | `base_snapshot_id`, `working_snapshot_id`, `patch_id` | Create a patch from two snapshots. |
 | `patch_preview` | `patch_id` | Return operations, hashes, run summaries, figures, and warnings. |
 | `patch_request_apply` | `patch_id` | Ask the GUI for approval; returns `approval_id` and `pending`. |
 | `patch_request_rollback` | `patch_id` | Ask the GUI to approve rollback of the active applied patch. |
 | `approval_status` | `approval_id` | Poll the GUI approval state. |
+| `analysis_run_wait` | `job_id`, optional `timeout_s`, `poll_interval_s` | Wait for a job while emitting MCP progress notifications. |
+| `client_roots` | none | List roots advertised by a client that supports the Roots capability. |
+| `plan_analysis` | `objective`, optional `analysis`, `working_snapshot_id`, `max_tokens` | Ask a sampling-capable client to plan from project summary and catalog metadata only. |
+| `project_create_guided` | `name`, `matrix` | Elicit confirmation, then delegate to the audited `project_create` tool. |
+
+The server also registers the `analysis_plan` and `result_summary` prompts,
+plus completion handlers for analysis names and snapshot identifiers. Client
+capability requests fail with `client_capability_unsupported` when the client
+does not advertise Roots, Sampling, or Elicitation.
 
 ### Resources
 
@@ -183,7 +301,17 @@ dependency is exactly `mcp>=1.26,<2`.
 
 Resource paths are project-relative and URL-encoded where required. MCP tool
 failures are returned as structured error objects; resource failures surface as
-an error whose message contains the structured JSON error.
+an error whose message contains the structured JSON error. List resources are
+limited to 100 items and artifact resources to 16 MiB; use `run_list` to paginate
+larger result sets.
+
+Jobs are persisted under `.paleoast/jobs/` with a default retention limit of 200
+terminal records; active queued/running records may temporarily exceed that
+limit and are never pruned. Each record carries an owner PID and instance ID,
+and the Manager holds an OS-level owner lock. Starting an MCP server marks only
+queued/running records whose owner lock is no longer held as `job_interrupted`;
+jobs owned by another live Manager are left untouched. CLI job commands do not
+perform this recovery, so they cannot interrupt another active server's jobs.
 
 ## 5. Project package layout and reproducibility manifest
 
@@ -212,6 +340,7 @@ matrix/workflow paths, and run history. Runtime files appear as they are used:
 - `patches/<patch_id>.json` contains the proposed file operations and hashes.
 - `.paleoast/apply-journal.json` records the active applied or rolled-back
   transaction.
+- `.paleoast/jobs/` contains persistent Job records and cancellation markers.
 - `audit.jsonl` records tool, actor, status, detail keys, and hashes rather
   than raw parameter values or Bridge tokens.
 - `agent-bridge.json` exists only while the GUI Bridge is bound to the
@@ -220,14 +349,20 @@ matrix/workflow paths, and run history. Runtime files appear as they are used:
 Each run manifest records `run_id`, `analysis`, `params`, `input_hash`, the
 PaleoAST and Python versions, start/finish times, duration, `seed`,
 `seed_reason`, status, warnings, error, and artifact paths/kinds/SHA-256
-hashes. If no seed is supplied, `seed_reason` is
+hashes. The `software` field also records platform, machine, and available
+third-party dependency versions. The `plugin` field records the plugin module,
+qualified class name, category, description, and a best-effort SHA-256 hash of
+the bound `analyze` callable source block (including decorators when available).
+If no seed is supplied, `seed_reason` is
 `caller_did_not_supply_seed`. Compare the stable semantic fields when checking
 reproducibility; timestamps, durations, and artifact ordering are not stable.
 
 Project and snapshot hashes exclude `snapshots`, `patches`, `audit.jsonl`,
-`agent-bridge.json`, and `.paleoast`. The manifest does not pin every
-third-party dependency version, so retain the Python environment used for a
-published analysis as well.
+`agent-bridge.json`, and `.paleoast`. The manifest records the dependencies that
+are installed and relevant to the run, but it is not a complete environment
+lock; use `paleoast-agent repro export-lock` to capture exact installed
+distribution versions and retain the Python environment used for a published
+analysis as well.
 
 ## 6. Security boundaries
 
@@ -236,8 +371,9 @@ published analysis as well.
   Only install trusted PaleoAST plugins and dependencies.
 - **Project-root boundary:** internal paths must be safe relative paths.
   Absolute paths, parent traversal, Windows drive/ADS syntax, backslashes, NUL
-  bytes, and symlinks resolving outside the project are rejected. The project
-  root itself is chosen by the user or MCP configuration.
+  bytes, and symlinks resolving outside the project are rejected. Run-result
+  listing rejects symbolic links and junctions entirely. The project root itself
+  is chosen by the user or MCP configuration.
 - **Stdio is not a sandbox:** the server and its spawned analysis processes
   run with the user's filesystem and network permissions. Project resources
   can be read by the MCP client, and the client or Agent may send project data
@@ -249,6 +385,12 @@ published analysis as well.
 - **Bridge:** the GUI Bridge is loopback-only and token-authenticated. The
   token is a local secret, not a user credential. The Bridge is not a public or
   remote API.
+- **HTTP/SSE:** loopback listeners enable DNS-rebinding protection and local
+  Host/Origin allowlists. Non-loopback listeners require a static Bearer token
+  or OIDC configuration and an explicit Host allowlist. TLS can be terminated
+  by the listener with `--tls-cert`/`--tls-key` or by a trusted reverse proxy;
+  keep plain HTTP on a trusted private network only. Never commit tokens or
+  place them in client URLs.
 - **Approval:** CLI/MCP apply and rollback operations only request approval.
   The GUI performs the mutation after a person approves. Pending approvals are
   in memory and are invalidated if the GUI binds a different project or its matrix/cache
@@ -306,3 +448,52 @@ manual recovery.
 | `patch_not_applied` or `backup_missing` | The patch is not the active applied transaction, or its backup snapshot is missing. | Roll back the active patch first, or restore a known-good project copy. |
 | `path_escape` | A path is absolute, contains traversal/drive/ADS syntax, or uses an escaping symlink. | Use a project-relative path and keep all linked content inside the project root. |
 | `transaction_recovery_required` | The filesystem swap and restoration both failed. | Stop writing to the project, retain the reported transaction directory, and recover from its preserved roots with support. |
+| `job_interrupted` | An MCP server recovered queued/running records whose owner Manager was no longer alive. | Inspect the job record and rerun from a valid working snapshot if needed. |
+| HTTP `401` | The Bearer token is missing or incorrect. | Set `PALEOAST_MCP_TOKEN` for the server and send the same token in the client Authorization header. |
+| Wildcard-bind `401` has no `resource_metadata` | `--public-url` was not configured, so discovery metadata is intentionally omitted. | Set `--public-url` to the absolute URL clients use and allow its Host with `--allowed-host`. |
+| HTTP `421` or `403` | The Host or Origin header is not allowed. | Add the exact deployment host/origin with `--allowed-host`/`--allowed-origin`; do not disable DNS-rebinding protection. |
+| `resource_too_large` | A list resource exceeds 100 items or an artifact exceeds 16 MiB. | Use `run_list` pagination or read the artifact from the project filesystem. |
+
+## 9. Multi-project MCP mode
+
+Single-project mode remains the default. For a long-lived server, create a
+standalone registry and start with `--registry`; `--default-project` selects
+the project used when a tool call omits `project_id`:
+
+```bash
+paleoast-agent-mcp --registry /path/to/projects.json --default-project demo --transport streamable-http
+```
+
+Every project tool accepts an optional `project_id`. The server resolves the
+root through the registry for each call, audits against that project, and
+keeps Job managers isolated per root. Project-scoped resource aliases use
+`paleoast://projects/{project_id}/...`; the original `paleoast://project/...`
+and `paleoast://snapshot/...` URIs continue to address the default project.
+
+## 10. Reproducibility verification
+
+Use `paleoast-agent repro verify` to compare two runs in the same project.
+The command exits 0 when semantic results match within the requested
+tolerances and 1 when they do not. Use `paleoast-agent repro export-lock` to
+capture exact installed distribution versions without environment variables.
+`scripts/repro_matrix.py` runs PCA, PCoA, and NMDS twice with a fixed seed and
+fails if any semantic comparison differs.
+
+A matching result is evidence of repeatability in the recorded environment,
+not proof of cross-platform or cross-version bit identity.
+
+## 11. Deployment assets
+
+The repository includes:
+
+- `deploy/Dockerfile` and `deploy/docker-compose.yml` for a non-root,
+  read-only container bound to loopback by default.
+- `deploy/paleoast-agent-mcp.service` for a hardened systemd unit.
+- `deploy/nginx.conf.example` for TLS reverse-proxy deployment.
+- `deploy/install-windows-service.ps1` for a low-privilege Windows Service.
+- `examples/mcp_client.py` for a minimal official-SDK stdio client.
+
+The container Compose file requires `PALEOAST_MCP_TOKEN` at runtime and uses
+`/healthz` for its health check. Remote deployments should terminate TLS at
+a trusted proxy or configure `--tls-cert`/`--tls-key`, use OIDC or a static
+Bearer token, and keep tokens out of command lines, images, and source control.

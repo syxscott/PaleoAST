@@ -1329,15 +1329,20 @@ def test_agent_dialog_apply_closes_only_after_applied(main_window, monkeypatch):
 
     created = _install_fake_agent_dialog(monkeypatch, click_apply=True)
     bridge = MagicMock()
-    bridge.complete_approval.return_value = {"status": "applied"}
+    callbacks = []
+    bridge.complete_approval_async.side_effect = lambda approval_id, approved, callback: callbacks.append(callback)
     main_window._agent_bridge = bridge
     monkeypatch.setattr(QMessageBox, "critical", MagicMock())
 
     main_window._on_agent_approval_requested("approval-1", {"patch_id": "agent_001", "action": "apply"})
 
-    bridge.complete_approval.assert_called_once_with("approval-1", True)
+    bridge.complete_approval_async.assert_called_once()
+    assert bridge.complete_approval_async.call_args.args[:2] == ("approval-1", True)
+    bridge.complete_approval.assert_not_called()
     from PyQt6.QtWidgets import QDialog
 
+    assert created[0].result() == QDialog.DialogCode.Rejected
+    callbacks[0]("approval-1", {"status": "applied"})
     assert created[0].result() == QDialog.DialogCode.Accepted
 
 
@@ -1346,15 +1351,18 @@ def test_agent_dialog_apply_failure_keeps_dialog_open(main_window, monkeypatch):
 
     created = _install_fake_agent_dialog(monkeypatch, click_apply=True)
     bridge = MagicMock()
-    bridge.complete_approval.return_value = {"status": "failed", "error": {"message": "apply failed"}}
+    callbacks = []
+    bridge.complete_approval_async.side_effect = lambda approval_id, approved, callback: callbacks.append(callback)
     main_window._agent_bridge = bridge
     critical = MagicMock()
     monkeypatch.setattr(QMessageBox, "critical", critical)
 
     main_window._on_agent_approval_requested("approval-1", {"patch_id": "agent_001", "action": "apply"})
 
-    assert bridge.complete_approval.call_args_list[0].args == ("approval-1", True)
-    assert bridge.complete_approval.call_args_list[1].args == ("approval-1", False)
+    bridge.complete_approval_async.assert_called_once()
+    assert bridge.complete_approval_async.call_args.args[:2] == ("approval-1", True)
+    assert created[0].result().name == "Rejected"
+    callbacks[0]("approval-1", {"status": "failed", "error": {"message": "apply failed"}})
     assert created[0].result().name == "Rejected"
     critical.assert_called_once()
 
@@ -1362,12 +1370,16 @@ def test_agent_dialog_apply_failure_keeps_dialog_open(main_window, monkeypatch):
 def test_agent_dialog_reject_completes_approval_false(main_window, monkeypatch):
     _install_fake_agent_dialog(monkeypatch, click_apply=False)
     bridge = MagicMock()
-    bridge.complete_approval.return_value = {"status": "rejected"}
+    bridge.complete_approval_async.side_effect = lambda approval_id, approved, callback: callback(
+        approval_id, {"status": "rejected"}
+    )
     main_window._agent_bridge = bridge
 
     main_window._on_agent_approval_requested("approval-1", {"patch_id": "agent_001", "action": "apply"})
 
-    bridge.complete_approval.assert_called_once_with("approval-1", False)
+    bridge.complete_approval_async.assert_called_once()
+    assert bridge.complete_approval_async.call_args.args[:2] == ("approval-1", False)
+    bridge.complete_approval.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -1386,7 +1398,9 @@ def test_agent_rollback_requires_approval(main_window, monkeypatch, answer, appr
     monkeypatch.setattr(QMessageBox, "information", MagicMock())
     monkeypatch.setattr(QMessageBox, "critical", MagicMock())
     bridge = MagicMock()
-    bridge.complete_approval.return_value = {"status": status}
+    bridge.complete_approval_async.side_effect = lambda approval_id, approved, callback: callback(
+        approval_id, {"status": status}
+    )
     main_window._agent_bridge = bridge
 
     main_window._on_agent_approval_requested(
@@ -1395,7 +1409,9 @@ def test_agent_rollback_requires_approval(main_window, monkeypatch, answer, appr
     )
 
     assert question.call_args.args[4] == QMessageBox.StandardButton.No
-    bridge.complete_approval.assert_called_once_with("approval-1", approved)
+    bridge.complete_approval_async.assert_called_once()
+    assert bridge.complete_approval_async.call_args.args[:2] == ("approval-1", approved)
+    bridge.complete_approval.assert_not_called()
 
 
 def test_agent_rollback_failure_uses_rollback_error_title(main_window, monkeypatch):
@@ -1409,7 +1425,9 @@ def test_agent_rollback_failure_uses_rollback_error_title(main_window, monkeypat
     critical = MagicMock()
     monkeypatch.setattr(QMessageBox, "critical", critical)
     bridge = MagicMock()
-    bridge.complete_approval.return_value = {"status": "failed", "error": {"message": "rollback failed"}}
+    bridge.complete_approval_async.side_effect = lambda approval_id, approved, callback: callback(
+        approval_id, {"status": "failed", "error": {"message": "rollback failed"}}
+    )
     main_window._agent_bridge = bridge
 
     main_window._on_agent_approval_requested(
@@ -1443,7 +1461,7 @@ def test_agent_approval_slot_logs_unexpected_bridge_exception(main_window, monke
     critical = MagicMock()
     monkeypatch.setattr(QMessageBox, "critical", critical)
     bridge = MagicMock()
-    bridge.complete_approval.side_effect = RuntimeError("bridge boom")
+    bridge.complete_approval_async.side_effect = RuntimeError("bridge boom")
     main_window._agent_bridge = bridge
 
     main_window._on_agent_approval_requested(

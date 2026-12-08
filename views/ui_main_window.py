@@ -2382,32 +2382,49 @@ class MainWindow(QMainWindow):
                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                     QMessageBox.StandardButton.No,
                 )
-                result = bridge.complete_approval(approval_id, confirmed == QMessageBox.StandardButton.Yes)
-                if result.get("status") == "rolled_back":
-                    QMessageBox.information(self, _("Patch Rolled Back"), preview["patch_id"])
-                elif result.get("status") != "rejected":
-                    QMessageBox.critical(self, _("Patch Rollback Failed"), _(self._agent_result_message(result)))
+
+                def on_rollback_completed(_approval_id: str, result: dict[str, Any]) -> None:
+                    if result.get("status") == "rolled_back":
+                        QMessageBox.information(self, _("Patch Rolled Back"), preview["patch_id"])
+                    elif result.get("status") != "rejected":
+                        QMessageBox.critical(self, _("Patch Rollback Failed"), _(self._agent_result_message(result)))
+
+                bridge.complete_approval_async(
+                    approval_id,
+                    confirmed == QMessageBox.StandardButton.Yes,
+                    on_rollback_completed,
+                )
                 return
 
             from views.agent_dialogs import AgentPatchPreviewDialog
 
             dialog = AgentPatchPreviewDialog(preview, self)
+            apply_requested = False
 
             def apply() -> None:
-                try:
-                    result = bridge.complete_approval(approval_id, True)
-                except Exception as exc:
-                    self._report_agent_error("Agent patch apply failed", exc)
+                nonlocal apply_requested
+                if apply_requested:
                     return
-                if result.get("status") == "applied":
-                    dialog.accept()
-                else:
-                    QMessageBox.critical(self, _("Patch Apply Failed"), _(self._agent_result_message(result)))
+                apply_requested = True
+                dialog._apply_button.setEnabled(False)
+
+                def on_apply_completed(_approval_id: str, result: dict[str, Any]) -> None:
+                    if result.get("status") == "applied":
+                        dialog.accept()
+                    else:
+                        QMessageBox.critical(self, _("Patch Apply Failed"), _(self._agent_result_message(result)))
+
+                try:
+                    bridge.complete_approval_async(approval_id, True, on_apply_completed)
+                except Exception:
+                    apply_requested = False
+                    dialog._apply_button.setEnabled(True)
+                    raise
 
             dialog._apply_button.clicked.connect(apply)
             dialog.exec()
-            if dialog.result() != QDialog.DialogCode.Accepted:
-                bridge.complete_approval(approval_id, False)
+            if dialog.result() != QDialog.DialogCode.Accepted and not apply_requested:
+                bridge.complete_approval_async(approval_id, False, lambda _approval_id, _result: None)
         except Exception as exc:
             self._report_agent_error("Agent approval failed", exc)
 

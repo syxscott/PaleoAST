@@ -6,6 +6,7 @@ from typing import Any
 from plugins import get_plugin_registry, register_builtin_analyses
 from plugins.base import data_slot_names
 
+from .contracts import signature_schema
 from .errors import AgentError
 from .jsoncodec import to_jsonable
 
@@ -58,10 +59,15 @@ class CatalogService:
         if plugin is None:
             raise AgentError("analysis_not_found", f"Unknown analysis: {name}")
         signature = plugin_parameter_signature(plugin)
+        schema = signature_schema(signature)
+        for property_schema in schema.get("properties", {}).values():
+            if "default" in property_schema:
+                property_schema["default"] = to_jsonable(property_schema["default"])
         return {
             "name": name,
             "category": plugin.category,
             "description": plugin.description,
+            "schema": schema,
             "parameters": [
                 {
                     "name": parameter.name,

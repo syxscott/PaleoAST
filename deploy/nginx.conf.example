@@ -1,0 +1,31 @@
+# Standalone syntax-checkable example. For an existing nginx installation,
+# merge the upstream and server blocks into its http context and terminate TLS
+# at nginx. Add the public server_name to the MCP --allowed-host list and enforce
+# authentication at the proxy before exposing this loopback service remotely.
+events {
+    worker_connections 1024;
+}
+
+http {
+    upstream paleoast_agent_mcp {
+        server 127.0.0.1:8765;
+        keepalive 8;
+    }
+
+    server {
+        listen 127.0.0.1:8088;
+        server_name localhost;
+        client_max_body_size 16m;
+
+        location = /mcp {
+            proxy_pass http://paleoast_agent_mcp;
+            proxy_http_version 1.1;
+            proxy_set_header Host 127.0.0.1:8765;
+            proxy_set_header X-Forwarded-Proto $scheme;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_set_header Connection "";
+            proxy_buffering off;
+            proxy_read_timeout 300s;
+        }
+    }
+}

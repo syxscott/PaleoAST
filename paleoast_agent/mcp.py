@@ -2,9 +2,15 @@ from __future__ import annotations
 
 import argparse
 import functools
+import inspect
 import json
+import os
 import re
+import stat
 import sys
+import threading
+from collections.abc import Callable, Mapping
+from contextvars import ContextVar
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, unquote
@@ -13,11 +19,14 @@ from .audit import audited_call
 from .bridge_client import BridgeClient
 from .catalog import CatalogService
 from .errors import AgentError
+from .http_transport import HttpTransportConfig
 from .jobs import JobManager
 from .jsoncodec import dumps_canonical, loads_strict
+from .matrix_codec import decode_matrix
 from .patches import PatchService
 from .paths import checked_project_path, safe_relative_path
 from .project import ProjectStore
+from .registry import ProjectRegistry
 from .snapshots import SnapshotService, checked_identifier
 
 if TYPE_CHECKING:
@@ -25,12 +34,227 @@ if TYPE_CHECKING:
 
 _RESULT_SUMMARY_FIELDS = ("run_id", "analysis", "status", "summary", "warnings", "error")
 _RUN_ID = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
+_MAX_PAGE_SIZE = 100
+_MAX_RESOURCE_ITEMS = 100
+_MAX_RESOURCE_BYTES = 16 * 1024 * 1024
+_CURRENT_PROJECT_ID: ContextVar[str | None] = ContextVar("paleoast_mcp_project_id", default=None)
+
+
+class _LazyCatalogService:
+    """Defer built-in analysis discovery until catalog data is requested."""
+
+    def __init__(self) -> None:
+        self._service: CatalogService | None = None
+        self._lock = threading.Lock()
+
+    def _get(self) -> CatalogService:
+        with self._lock:
+            if self._service is None:
+                self._service = CatalogService()
+            return self._service
+
+    def list(self) -> list[dict[str, Any]]:
+        return self._get().list()
+
+    def describe(self, name: str) -> dict[str, Any]:
+        return self._get().describe(name)
+
+
+class _ProjectJobManagers:
+    """Route job operations to the manager bound to the active project."""
+
+    def __init__(self, project_resolver: Callable[[], Path]) -> None:
+        self._project_resolver = project_resolver
+        self._managers: dict[Path, JobManager] = {}
+        self._lock = threading.RLock()
+        self._closed = False
+
+    def _manager(self) -> JobManager:
+        project_root = self._project_resolver().resolve()
+        with self._lock:
+            if self._closed:
+                raise AgentError("job_manager_closed", "Job manager is closed")
+            manager = self._managers.get(project_root)
+            if manager is None:
+                manager = JobManager(project_root)
+                self._managers[project_root] = manager
+            return manager
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._manager(), name)
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            managers = tuple(self._managers.values())
+            self._managers.clear()
+        first_error: BaseException | None = None
+        for manager in managers:
+            try:
+                manager.close()
+            except BaseException as exc:
+                if first_error is None:
+                    first_error = exc
+        if first_error is not None:
+            raise first_error
+
+
+@functools.lru_cache(maxsize=1)
+def _tool_error_envelope_type() -> type[Any]:
+    from pydantic import BaseModel, ConfigDict
+
+    class TypedToolError(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+        code: str
+        message: str
+        details: dict[str, Any]
+        retryable: bool
+        traceback: str | None
+
+    class ToolErrorEnvelope(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+        error: TypedToolError
+
+    return ToolErrorEnvelope
+
+
+def _project_aware_tool(func: Callable[..., Any], scopes: tuple[str, ...]) -> Callable[..., Any]:
+    from .auth import enforce_scopes
+
+    guarded = enforce_scopes(scopes)(func) if scopes else func
+    signature = inspect.signature(guarded, eval_str=True)
+    parameters = list(signature.parameters.values())
+    if "project_id" not in signature.parameters:
+        parameters.append(
+            inspect.Parameter("project_id", inspect.Parameter.KEYWORD_ONLY, default=None, annotation=str | None)
+        )
+    signature = signature.replace(parameters=parameters)
+    return_annotation = signature.return_annotation
+    if (
+        return_annotation is not inspect.Signature.empty
+        and return_annotation is not dict
+        and getattr(return_annotation, "__origin__", None) is not dict
+    ):
+        signature = signature.replace(return_annotation=return_annotation | _tool_error_envelope_type())
+
+    def select_project(kwargs: dict[str, Any]) -> tuple[str | None, Any]:
+        project_id = kwargs.pop("project_id", None)
+        current = _CURRENT_PROJECT_ID.get()
+        return project_id if project_id is not None else current, _CURRENT_PROJECT_ID.set(
+            project_id if project_id is not None else current
+        )
+
+    if inspect.iscoroutinefunction(guarded):
+
+        @functools.wraps(guarded)
+        async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
+            _, token = select_project(kwargs)
+            try:
+                return await guarded(*args, **kwargs)
+            except AgentError as exc:
+                return {"error": exc.to_dict()}
+            except PermissionError:
+                error = AgentError("insufficient_scope", "Required OIDC scopes are missing")
+                return {"error": error.to_dict()}
+            finally:
+                _CURRENT_PROJECT_ID.reset(token)
+
+        async_wrapper.__signature__ = signature  # type: ignore[attr-defined]
+        async_wrapper.__annotations__ = {
+            name: parameter.annotation
+            for name, parameter in signature.parameters.items()
+            if parameter.annotation is not inspect.Parameter.empty
+        }
+        if signature.return_annotation is not inspect.Signature.empty:
+            async_wrapper.__annotations__["return"] = signature.return_annotation
+        return async_wrapper
+
+    @functools.wraps(guarded)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        _, token = select_project(kwargs)
+        try:
+            return guarded(*args, **kwargs)
+        except AgentError as exc:
+            return {"error": exc.to_dict()}
+        except PermissionError:
+            error = AgentError("insufficient_scope", "Required OIDC scopes are missing")
+            return {"error": error.to_dict()}
+        finally:
+            _CURRENT_PROJECT_ID.reset(token)
+
+    wrapper.__signature__ = signature  # type: ignore[attr-defined]
+    wrapper.__annotations__ = {
+        name: parameter.annotation
+        for name, parameter in signature.parameters.items()
+        if parameter.annotation is not inspect.Parameter.empty
+    }
+    if signature.return_annotation is not inspect.Signature.empty:
+        wrapper.__annotations__["return"] = signature.return_annotation
+    return wrapper
+
+
+def _install_project_aware_tools(server: Any, tool_scopes: Mapping[str, Any]) -> None:
+    from mcp.server.fastmcp.tools.base import Tool
+
+    for name, tool in tuple(server._tool_manager._tools.items()):
+        configured = tool_scopes.get(name, ())
+        scopes = (configured,) if isinstance(configured, str) else tuple(configured)
+        wrapped = _project_aware_tool(tool.fn, scopes)
+        server._tool_manager._tools[name] = Tool.from_function(
+            wrapped,
+            name=tool.name,
+            title=tool.title,
+            description=tool.description,
+            annotations=tool.annotations,
+            icons=tool.icons,
+            meta=tool.meta,
+        )
+
+
+def _pagination(limit: int, offset: int) -> tuple[int, int]:
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= _MAX_PAGE_SIZE:
+        raise AgentError("invalid_limit", f"limit must be an integer between 1 and {_MAX_PAGE_SIZE}")
+    if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+        raise AgentError("invalid_offset", "offset must be an integer greater than or equal to 0")
+    return limit, offset
+
+
+def _checked_resource_bytes(path: Path) -> bytes:
+    try:
+        size = path.stat().st_size
+    except FileNotFoundError as exc:
+        raise AgentError("artifact_not_found", "Artifact does not exist") from exc
+    except OSError as exc:
+        raise AgentError("resource_io_error", str(exc) or "Resource could not be read") from exc
+    if size > _MAX_RESOURCE_BYTES:
+        raise AgentError("resource_too_large", "Resource exceeds the 16 MiB inline limit")
+    return path.read_bytes()
 
 
 def _checked_run_id(value: str) -> str:
     if not isinstance(value, str) or not _RUN_ID.fullmatch(value) or value in {".", ".."}:
         raise AgentError("invalid_identifier", "Invalid run identifier")
     return value
+
+
+def _is_reparse_point(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    if os.name != "nt":
+        return False
+    return bool(os.lstat(path).st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _checked_run_result_path(root: Path, path: Path) -> Path:
+    relative = Path("results") / path.name
+    target = checked_project_path(root, relative)
+    current = root
+    for part in (None, *relative.parts):
+        if part is not None:
+            current = current / part
+        if _is_reparse_point(current):
+            raise AgentError("path_escape", "Run result paths must not contain symbolic links or reparse points")
+    return target
 
 
 def _snapshot_root(project_root: Path, snapshot_id: str) -> Path:
@@ -43,7 +267,7 @@ def _snapshot_root(project_root: Path, snapshot_id: str) -> Path:
 
 def _read_result(snapshot_root: Path, run_id: str) -> dict[str, Any]:
     identifier = _checked_run_id(run_id)
-    target = checked_project_path(snapshot_root, Path("results") / f"{identifier}.json")
+    target = _checked_run_result_path(snapshot_root, Path(f"{identifier}.json"))
     try:
         record = loads_strict(target.read_text(encoding="utf-8"))
     except FileNotFoundError as exc:
@@ -71,25 +295,83 @@ def _compact_job_status(status: dict[str, Any]) -> dict[str, Any]:
     return compact
 
 
-def build_server(project_root: Path) -> FastMCP:
+def build_server(
+    project_root: Path | None,
+    *,
+    allow_create: bool = False,
+    http_config: HttpTransportConfig | None = None,
+    project_resolver: Callable[[str | None], Path | str] | None = None,
+    project_lister: Callable[[], Mapping[str, Any]] | None = None,
+    operations_config: Mapping[str, Any] | None = None,
+    protocol_extras: bool = True,
+) -> FastMCP:
     from mcp.server.fastmcp import FastMCP
+    from mcp.types import ToolAnnotations
 
-    root = Path(project_root).resolve()
+    root = Path(project_root).resolve() if project_root is not None else None
     server = FastMCP(
         "PaleoAST Agent",
         instructions=(
             "Reproducible PaleoAST project analysis through typed tools. "
             "Project data may be sent to the model provider; local stdio is not a sandbox."
         ),
+        **(http_config.fastmcp_kwargs() if http_config is not None else {}),
     )
-    jobs = JobManager(root)
+    tool_scopes = dict((operations_config or {}).get("tool_scopes", {}))
+    if project_lister is None and project_resolver is not None:
+        project_lister = getattr(project_resolver, "list_projects", None)
+
+    def resolve_project(project_id: str | None = None) -> Path:
+        selected = project_id if project_id is not None else _CURRENT_PROJECT_ID.get()
+        if project_resolver is None:
+            if root is None:
+                raise AgentError("project_required", "A project root is required")
+            if selected not in (None, "default"):
+                raise AgentError("project_not_found", f"Unknown project: {selected}")
+            return root
+        return Path(project_resolver(selected)).resolve()
+
+    def list_projects() -> dict[str, Any]:
+        if project_lister is not None:
+            return dict(project_lister())
+        if project_resolver is not None:
+            return {"projects": []}
+        if root is None:
+            return {"projects": []}
+        try:
+            name = ProjectStore(resolve_project()).summary()["name"]
+        except (AgentError, OSError):
+            name = root.name
+        return {"projects": [{"project_id": "default", "root": root.as_posix(), "name": name}]}
+
+    def snapshot_resource_uri(path: str) -> str:
+        project_id = _CURRENT_PROJECT_ID.get()
+        if project_resolver is not None and project_id is not None:
+            return f"paleoast://projects/{quote(project_id, safe='')}/snapshot/{path}"
+        return f"paleoast://snapshot/{path}"
+
+    jobs = _ProjectJobManagers(resolve_project)
+    catalog_service = _LazyCatalogService()
+
+    def tool(*, read_only: bool = False, destructive: bool = False, idempotent: bool = False):
+        def decorate(func):
+            return server.tool(
+                annotations=ToolAnnotations(
+                    readOnlyHint=read_only,
+                    destructiveHint=destructive,
+                    idempotentHint=idempotent,
+                    openWorldHint=False,
+                )
+            )(func)
+
+        return decorate
 
     def audited(name: str):
         def decorate(func):
             @functools.wraps(func)
             def wrapper(*args: Any, **kwargs: Any) -> Any:
                 try:
-                    return audited_call(root, name, "agent", func, *args, **kwargs)
+                    return audited_call(resolve_project(), name, "agent", func, *args, **kwargs)
                 except AgentError as exc:
                     return {"error": exc.to_dict()}
 
@@ -110,44 +392,76 @@ def build_server(project_root: Path) -> FastMCP:
 
         return wrapper
 
-    @server.tool()
+    if project_resolver is not None:
+
+        @tool(read_only=True)
+        def project_list() -> dict[str, Any]:
+            """List projects available to this MCP server."""
+            return list_projects()
+
+    @tool(read_only=True)
     @audited("project_inspect")
     def project_inspect() -> dict[str, Any]:
-        return ProjectStore(root).summary()
+        """Return a compact project summary without exposing the full matrix."""
+        return ProjectStore(resolve_project()).summary()
 
-    @server.tool()
+    @tool()
+    @audited("project_create")
+    def project_create(name: str, matrix: dict[str, Any]) -> dict[str, Any]:
+        """Create a project from a PaleoAST matrix payload when the server was started with --allow-create."""
+        if not allow_create:
+            raise AgentError("project_creation_disabled", "Project creation requires --allow-create")
+        store = ProjectStore(resolve_project())
+        store.create(name, decode_matrix(matrix))
+        return {**store.summary(), "hash": store.hash()}
+
+    @tool(read_only=True)
+    @audited("project_validate")
+    def project_validate() -> dict[str, Any]:
+        """Validate the bound project and return its content hash and summary."""
+        store = ProjectStore(resolve_project())
+        return {"valid": True, "hash": store.hash(), "summary": store.summary()}
+
+    @tool(read_only=True)
     @audited("data_summary")
     def data_summary() -> dict[str, Any]:
-        project = ProjectStore(root).load()
+        """Return project shape plus metadata counts without returning raw matrix values."""
+        project = ProjectStore(resolve_project()).load()
         return {
-            **ProjectStore(root).summary(),
+            **ProjectStore(resolve_project()).summary(),
             "metadata_keys": sorted(project.matrix.metadata),
             "specimen_metadata_count": sum(bool(metadata) for metadata in project.matrix.specimen_metadata),
             "column_metadata_count": project.matrix.n_variables,
         }
 
-    @server.tool()
+    @tool(read_only=True)
     @audited("catalog_list")
     def catalog_list() -> list[dict[str, Any]]:
-        return CatalogService().list()
+        """List available PaleoAST analyses with categories and descriptions."""
+        return catalog_service.list()
 
-    @server.tool()
+    @tool(read_only=True)
     @audited("catalog_describe")
     def catalog_describe(name: str) -> dict[str, Any]:
-        return CatalogService().describe(name)
+        """Describe an analysis, including a JSON Schema for its parameters."""
+        return catalog_service.describe(name)
 
-    @server.tool()
+    @tool()
     @audited("snapshot_create")
     def snapshot_create(snapshot_id: str) -> dict[str, Any]:
-        return SnapshotService(ProjectStore(root)).create(snapshot_id)
+        """Create an immutable base snapshot of the bound project."""
+        return SnapshotService(ProjectStore(resolve_project())).create(snapshot_id)
 
-    @server.tool()
+    @tool()
     @audited("snapshot_work")
     def snapshot_work(base_snapshot_id: str, working_snapshot_id: str) -> dict[str, Any]:
-        path = SnapshotService(ProjectStore(root)).create_working_copy(base_snapshot_id, working_snapshot_id)
+        """Create a working snapshot from an immutable base snapshot."""
+        path = SnapshotService(ProjectStore(resolve_project())).create_working_copy(
+            base_snapshot_id, working_snapshot_id
+        )
         return {"working_snapshot_id": working_snapshot_id, "path": str(path)}
 
-    @server.tool()
+    @tool()
     @audited("analysis_run")
     def analysis_run(
         working_snapshot_id: str,
@@ -156,9 +470,10 @@ def build_server(project_root: Path) -> FastMCP:
         seed: int | None = None,
         timeout_s: float | None = None,
     ) -> dict[str, Any]:
+        """Start one typed analysis job; call catalog_describe first for the parameter JSON Schema."""
         return {"job_id": jobs.submit(working_snapshot_id, analysis, params, seed, timeout_s=timeout_s)}
 
-    @server.tool()
+    @tool()
     @audited("workflow_run")
     def workflow_run(
         working_snapshot_id: str,
@@ -166,24 +481,61 @@ def build_server(project_root: Path) -> FastMCP:
         seed: int | None = None,
         timeout_s: float | None = None,
     ) -> dict[str, Any]:
+        """Start a data-only workflow recipe and return a job identifier."""
         return {"job_id": jobs.submit_workflow(working_snapshot_id, steps, seed, timeout_s=timeout_s)}
 
-    @server.tool()
+    @tool(read_only=True)
     @audited("job_status")
     def job_status(job_id: str) -> dict[str, Any]:
+        """Return compact status, progress, and result summaries for a job."""
         return _compact_job_status(jobs.status(job_id))
 
-    @server.tool()
+    @tool(destructive=True)
     @audited("job_cancel")
     def job_cancel(job_id: str) -> dict[str, Any]:
+        """Request cancellation of a running job and return its resulting status."""
         return _compact_job_status(jobs.cancel(job_id))
 
-    @server.tool()
+    @tool(read_only=True)
+    @audited("job_list")
+    def job_list(limit: int = 20, offset: int = 0) -> dict[str, Any]:
+        """List persisted jobs with bounded pagination."""
+        return jobs.list(limit=limit, offset=offset)
+
+    @tool(read_only=True)
+    @audited("run_list")
+    def run_list(working_snapshot_id: str | None = None, limit: int = 20, offset: int = 0) -> dict[str, Any]:
+        """List compact run records for the project or a working snapshot with pagination."""
+        limit, offset = _pagination(limit, offset)
+        project_root = resolve_project()
+        result_root = project_root if working_snapshot_id is None else _snapshot_root(project_root, working_snapshot_id)
+        paths = sorted((result_root / "results").glob("*.json"))
+        items = []
+        for path in paths[offset : offset + limit]:
+            target = _checked_run_result_path(result_root, path)
+            try:
+                record = loads_strict(target.read_text(encoding="utf-8"))
+            except UnicodeDecodeError as exc:
+                raise AgentError("invalid_run_record", f"Run result is not valid UTF-8: {path.name}") from exc
+            except OSError as exc:
+                raise AgentError("invalid_run_record", f"Run result could not be read: {path.name}") from exc
+            items.append(_result_summary(record) if isinstance(record, dict) else {"error": "invalid_run_record"})
+        total = len(paths)
+        return {
+            "items": items,
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "next_offset": offset + limit if offset + limit < total else None,
+        }
+
+    @tool(read_only=True)
     @audited("artifact_read")
     def artifact_read(working_snapshot_id: str, path: str) -> dict[str, Any]:
+        """Return an artifact descriptor and MCP resource URI without inlining file bytes."""
         from .hashing import hash_file
 
-        snapshot_root = _snapshot_root(root, working_snapshot_id)
+        snapshot_root = _snapshot_root(resolve_project(), working_snapshot_id)
         relative = safe_relative_path(path)
         target = checked_project_path(snapshot_root, relative)
         if not target.is_file():
@@ -191,53 +543,55 @@ def build_server(project_root: Path) -> FastMCP:
         return {
             "path": relative.as_posix(),
             "sha256": hash_file(target),
-            "resource": f"paleoast://snapshot/{working_snapshot_id}/artifact/{quote(relative.as_posix(), safe='')}",
+            "resource": snapshot_resource_uri(f"{working_snapshot_id}/artifact/{quote(relative.as_posix(), safe='')}"),
         }
 
-    @server.tool()
+    @tool(read_only=True)
     @audited("result_read")
     def result_read(working_snapshot_id: str, run_id: str) -> dict[str, Any]:
-        snapshot_root = _snapshot_root(root, working_snapshot_id)
+        """Return a compact run record and the URI of its full result resource."""
+        snapshot_root = _snapshot_root(resolve_project(), working_snapshot_id)
         record = _read_result(snapshot_root, run_id)
         return {
             **_result_summary(record),
-            "resource": f"paleoast://snapshot/{working_snapshot_id}/result/{run_id}",
+            "resource": snapshot_resource_uri(f"{working_snapshot_id}/result/{run_id}"),
         }
 
-    @server.tool()
+    @tool()
     @audited("patch_create")
     def patch_create(base_snapshot_id: str, working_snapshot_id: str, patch_id: str) -> dict[str, Any]:
-        return PatchService.create(root, base_snapshot_id, working_snapshot_id, patch_id)
+        """Create a hashed patch describing differences between two snapshots."""
+        return PatchService.create(resolve_project(), base_snapshot_id, working_snapshot_id, patch_id)
 
-    @server.tool()
+    @tool(read_only=True)
     @audited("patch_preview")
     def patch_preview(patch_id: str) -> dict[str, Any]:
-        return PatchService.preview(root, patch_id)
+        """Preview patch operations, hashes, run summaries, figures, and warnings."""
+        return PatchService.preview(resolve_project(), patch_id)
 
-    @server.tool()
+    @tool(destructive=True)
     @audited("patch_request_apply")
     def patch_request_apply(patch_id: str) -> dict[str, Any]:
-        return BridgeClient(root).request("request_apply_patch", {"patch_id": patch_id})
+        """Ask the running GUI Bridge for human approval before applying a patch."""
+        return BridgeClient(resolve_project()).request("request_apply_patch", {"patch_id": patch_id})
 
-    @server.tool()
+    @tool(destructive=True)
     @audited("patch_request_rollback")
     def patch_request_rollback(patch_id: str) -> dict[str, Any]:
-        return BridgeClient(root).request("request_rollback_patch", {"patch_id": patch_id})
+        """Ask the running GUI Bridge for human approval before rolling back a patch."""
+        return BridgeClient(resolve_project()).request("request_rollback_patch", {"patch_id": patch_id})
 
-    @server.tool()
+    @tool(read_only=True)
     @audited("approval_status")
     def approval_status(approval_id: str) -> dict[str, Any]:
-        return BridgeClient(root).request("approval_status", {"approval_id": approval_id})
+        """Poll the GUI Bridge for the current human approval decision."""
+        return BridgeClient(resolve_project()).request("approval_status", {"approval_id": approval_id})
 
-    @server.resource("paleoast://project/summary")
-    @resource_errors
-    def project_summary() -> str:
-        return json.dumps(ProjectStore(root).summary(), ensure_ascii=False, sort_keys=True)
+    def project_summary_data(project_root: Path) -> str:
+        return json.dumps(ProjectStore(project_root).summary(), ensure_ascii=False, sort_keys=True)
 
-    @server.resource("paleoast://project/schema")
-    @resource_errors
-    def project_schema() -> str:
-        project = ProjectStore(root).load()
+    def project_schema_data(project_root: Path) -> str:
+        project = ProjectStore(project_root).load()
         return json.dumps(
             {
                 "row_labels": project.matrix.row_labels,
@@ -252,58 +606,211 @@ def build_server(project_root: Path) -> FastMCP:
             sort_keys=True,
         )
 
+    def project_data_data(project_root: Path) -> str:
+        project = ProjectStore(project_root).load()
+        matrix_relative = project.manifest["current_state"].get("matrix", "data/matrix.json")
+        return _checked_resource_bytes(checked_project_path(project_root, matrix_relative)).decode("utf-8")
+
+    def project_runs_data(project_root: Path) -> str:
+        paths = sorted((project_root / "results").glob("*.json"))
+        if len(paths) > _MAX_RESOURCE_ITEMS:
+            raise AgentError("resource_too_large", "Use the run_list tool to paginate more than 100 runs")
+        records = []
+        for path in paths:
+            target = _checked_run_result_path(project_root, path)
+            records.append(loads_strict(target.read_text(encoding="utf-8")))
+        return json.dumps(records, ensure_ascii=False, sort_keys=True)
+
+    def snapshot_results_data(project_root: Path, snapshot_id: str) -> str:
+        snapshot_root = _snapshot_root(project_root, snapshot_id)
+        paths = sorted((snapshot_root / "results").glob("*.json"))
+        if len(paths) > _MAX_RESOURCE_ITEMS:
+            raise AgentError("resource_too_large", "Use the run_list tool to paginate more than 100 runs")
+        records = []
+        for path in paths:
+            target = _checked_run_result_path(snapshot_root, path)
+            record = loads_strict(target.read_text(encoding="utf-8"))
+            records.append(_result_summary(record))
+        return json.dumps(records, ensure_ascii=False, sort_keys=True)
+
+    def snapshot_result_data(project_root: Path, snapshot_id: str, run_id: str) -> str:
+        record = _read_result(_snapshot_root(project_root, snapshot_id), run_id)
+        return json.dumps(record, ensure_ascii=False, sort_keys=True)
+
+    def snapshot_artifact_data(project_root: Path, snapshot_id: str, artifact_path: str) -> bytes:
+        snapshot_root = _snapshot_root(project_root, snapshot_id)
+        relative = safe_relative_path(unquote(artifact_path))
+        target = checked_project_path(snapshot_root, relative)
+        try:
+            return _checked_resource_bytes(target)
+        except FileNotFoundError as exc:
+            raise AgentError("artifact_not_found", f"Unknown artifact: {relative.as_posix()}") from exc
+
+    @server.resource("paleoast://project/summary")
+    @resource_errors
+    def project_summary() -> str:
+        return project_summary_data(resolve_project())
+
+    @server.resource("paleoast://projects/{project_id}/project/summary")
+    @resource_errors
+    def project_summary_alias(project_id: str) -> str:
+        return project_summary_data(resolve_project(project_id))
+
+    @server.resource("paleoast://project/schema")
+    @resource_errors
+    def project_schema() -> str:
+        return project_schema_data(resolve_project())
+
+    @server.resource("paleoast://projects/{project_id}/project/schema")
+    @resource_errors
+    def project_schema_alias(project_id: str) -> str:
+        return project_schema_data(resolve_project(project_id))
+
     @server.resource("paleoast://project/data")
     @resource_errors
     def project_data() -> str:
-        project = ProjectStore(root).load()
-        matrix_relative = project.manifest["current_state"].get("matrix", "data/matrix.json")
-        return checked_project_path(root, matrix_relative).read_text(encoding="utf-8")
+        return project_data_data(resolve_project())
+
+    @server.resource("paleoast://projects/{project_id}/project/data")
+    @resource_errors
+    def project_data_alias(project_id: str) -> str:
+        return project_data_data(resolve_project(project_id))
 
     @server.resource("paleoast://project/runs")
     @resource_errors
     def project_runs() -> str:
-        records = [loads_strict(path.read_text(encoding="utf-8")) for path in sorted((root / "results").glob("*.json"))]
-        return json.dumps(records, ensure_ascii=False, sort_keys=True)
+        return project_runs_data(resolve_project())
+
+    @server.resource("paleoast://projects/{project_id}/project/runs")
+    @resource_errors
+    def project_runs_alias(project_id: str) -> str:
+        return project_runs_data(resolve_project(project_id))
 
     @server.resource("paleoast://snapshot/{snapshot_id}/results")
     @resource_errors
     def snapshot_results(snapshot_id: str) -> str:
-        snapshot_root = _snapshot_root(root, snapshot_id)
-        records = []
-        for path in sorted((snapshot_root / "results").glob("*.json")):
-            record = loads_strict(path.read_text(encoding="utf-8"))
-            records.append(_result_summary(record))
-        return json.dumps(records, ensure_ascii=False, sort_keys=True)
+        return snapshot_results_data(resolve_project(), snapshot_id)
+
+    @server.resource("paleoast://projects/{project_id}/snapshot/{snapshot_id}/results")
+    @resource_errors
+    def snapshot_results_alias(project_id: str, snapshot_id: str) -> str:
+        return snapshot_results_data(resolve_project(project_id), snapshot_id)
 
     @server.resource("paleoast://snapshot/{snapshot_id}/result/{run_id}")
     @resource_errors
     def snapshot_result(snapshot_id: str, run_id: str) -> str:
-        snapshot_root = _snapshot_root(root, snapshot_id)
-        record = _read_result(snapshot_root, run_id)
-        return json.dumps(record, ensure_ascii=False, sort_keys=True)
+        return snapshot_result_data(resolve_project(), snapshot_id, run_id)
+
+    @server.resource("paleoast://projects/{project_id}/snapshot/{snapshot_id}/result/{run_id}")
+    @resource_errors
+    def snapshot_result_alias(project_id: str, snapshot_id: str, run_id: str) -> str:
+        return snapshot_result_data(resolve_project(project_id), snapshot_id, run_id)
 
     @server.resource("paleoast://snapshot/{snapshot_id}/artifact/{artifact_path}")
     @resource_errors
     def snapshot_artifact(snapshot_id: str, artifact_path: str) -> bytes:
-        snapshot_root = _snapshot_root(root, snapshot_id)
-        relative = safe_relative_path(unquote(artifact_path))
-        target = checked_project_path(snapshot_root, relative)
-        try:
-            return target.read_bytes()
-        except FileNotFoundError as exc:
-            raise AgentError("artifact_not_found", f"Unknown artifact: {relative.as_posix()}") from exc
+        return snapshot_artifact_data(resolve_project(), snapshot_id, artifact_path)
 
+    @server.resource("paleoast://projects/{project_id}/snapshot/{snapshot_id}/artifact/{artifact_path}")
+    @resource_errors
+    def snapshot_artifact_alias(project_id: str, snapshot_id: str, artifact_path: str) -> bytes:
+        return snapshot_artifact_data(resolve_project(project_id), snapshot_id, artifact_path)
+
+    if protocol_extras:
+        from .protocol_extras import register_protocol_extras
+
+        register_protocol_extras(server, catalog_service, jobs, lambda: resolve_project())
+
+    _install_project_aware_tools(server, tool_scopes)
     server._paleoast_jobs = jobs
+    server._paleoast_project_resolver = resolve_project
+    server._paleoast_tool_scopes = tool_scopes
     return server
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="paleoast-agent-mcp", description="PaleoAST local stdio MCP adapter")
-    parser.add_argument("--project", type=Path, required=True)
+    parser = argparse.ArgumentParser(prog="paleoast-agent-mcp", description="PaleoAST MCP adapter")
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--project", type=Path, help="Single project root")
+    source.add_argument("--registry", type=Path, help="Project registry JSON file")
+    parser.add_argument("--default-project", help="Default project identifier when using --registry")
+    parser.add_argument("--allow-create", action="store_true", help="Allow project_create in an empty project root")
+    parser.add_argument("--transport", choices=("stdio", "streamable-http", "sse"), default="stdio")
+    parser.add_argument("--host", default="127.0.0.1", help="HTTP listen host")
+    parser.add_argument("--port", type=int, default=8000, help="HTTP listen port")
+    parser.add_argument(
+        "--auth-token", default=os.environ.get("PALEOAST_MCP_TOKEN"), help="Bearer token for HTTP transports"
+    )
+    parser.add_argument("--allowed-host", action="append", default=[], help="Allowed Host header value; repeatable")
+    parser.add_argument("--allowed-origin", action="append", default=[], help="Allowed Origin header value; repeatable")
+    parser.add_argument("--public-url", help="Public HTTP(S) URL clients use to reach this MCP server")
+    parser.add_argument("--trusted-proxy", action="append", default=[], help="Trusted proxy IP or CIDR; repeatable")
+    parser.add_argument("--oidc-issuer", help="OIDC issuer URL for HTTP transports")
+    parser.add_argument("--oidc-audience", help="Expected OIDC audience for HTTP transports")
+    parser.add_argument("--oidc-scope", action="append", default=[], help="Required OIDC scope; repeatable")
+    parser.add_argument("--tls-cert", type=Path, help="TLS certificate file for HTTP transports")
+    parser.add_argument("--tls-key", type=Path, help="TLS private key file for HTTP transports")
+    parser.add_argument("--rate-limit", type=int, help="HTTP requests per minute per client IP")
+    parser.add_argument("--rate-limit-burst", type=int, help="HTTP token bucket burst size")
+    parser.add_argument("--metrics-path", default="/metrics", help="HTTP metrics route")
     args = parser.parse_args(argv)
-    ProjectStore(args.project).load()
+    if args.default_project is not None and args.registry is None:
+        parser.error("--default-project requires --registry")
+
+    root = args.project or Path.cwd()
+    project_resolver = None
+    project_lister = None
+    if args.registry is not None:
+        registry = ProjectRegistry(args.registry)
+
+        def resolve_registered_project(project_id: str | None = None) -> Path:
+            selected = project_id or args.default_project
+            if selected is None:
+                raise AgentError("project_required", "project_id is required unless --default-project is set")
+            return registry.resolve(selected)
+
+        if args.default_project is not None:
+            registry.resolve(args.default_project)
+        project_resolver = resolve_registered_project
+        project_lister = registry.list
+    elif (root.exists() and any(root.iterdir())) or not args.allow_create:
+        ProjectStore(root).load()
+
+    http_config = None
+    if args.transport != "stdio":
+        http_options: dict[str, Any] = {
+            "host": args.host,
+            "port": args.port,
+            "token": args.auth_token,
+            "allowed_hosts": tuple(args.allowed_host),
+            "allowed_origins": tuple(args.allowed_origin),
+            "public_url": args.public_url,
+            "tls_cert": args.tls_cert,
+            "tls_key": args.tls_key,
+            "oidc_issuer": args.oidc_issuer,
+            "oidc_audience": args.oidc_audience,
+            "oidc_scopes": tuple(args.oidc_scope),
+            "rate_limit_per_minute": args.rate_limit,
+            "rate_limit_burst": args.rate_limit_burst,
+            "metrics_path": args.metrics_path,
+        }
+        if args.trusted_proxy:
+            http_options["trusted_proxies"] = tuple(args.trusted_proxy)
+        http_config = HttpTransportConfig(**http_options)
+        try:
+            http_config.validate()
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+    build_options: dict[str, Any] = {
+        "allow_create": args.allow_create,
+        "http_config": http_config,
+    }
+    if project_resolver is not None:
+        build_options["project_resolver"] = project_resolver
+        build_options["project_lister"] = project_lister
     try:
-        server = build_server(args.project)
+        server = build_server(root, **build_options)
     except ModuleNotFoundError as exc:
         if exc.name == "mcp" or (exc.name is not None and exc.name.startswith("mcp.")):
             print(
@@ -313,7 +820,13 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         raise
     try:
-        server.run(transport="stdio")
+        http_app_method = "streamable_http_app" if args.transport == "streamable-http" else "sse_app"
+        if args.transport == "stdio" or not callable(getattr(server, http_app_method, None)):
+            server.run(transport=args.transport)
+        else:
+            from .http_runtime import run_http_server
+
+            run_http_server(server, args.transport, http_config)
     finally:
         server._paleoast_jobs.close()
     return 0

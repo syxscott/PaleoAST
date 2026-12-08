@@ -1,0 +1,260 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Validate version, quality gates, and distributions
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install system libraries for PyQt6
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libegl1 libgl1 libxkbcommon-x11-0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-shape0 libxcb-xinerama0 libxcb-cursor0
+      - name: Install project and release tools
+        run: python -m pip install --upgrade pip build twine
+      - name: Install project with test and Agent dependencies
+        run: python -m pip install -e ".[dev,full,agent]"
+      - name: Verify version consistency and tag
+        run: |
+          python - <<'PY'
+          import os
+          import re
+          import tomllib
+          from pathlib import Path
+
+          root = Path(".")
+          project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+          version = project["project"]["version"]
+          checks = [
+              (r'^APP_VERSION: Final\[str\] = "([^"]+)"', "config/constants.py", "APP_VERSION"),
+              (r'^VERSION = "([^"]+)"', "packaging/build_msi.py", "MSI VERSION"),
+              (r'^MSI = ROOT / "dist" / "PaleoAST-([^"]+)-windows-x64\.msi"', "packaging/make_msi.py", "WiX MSI filename VERSION"),
+              (r'^\s*version="([^"]+)"', "packaging/cx_freeze_setup.py", "cx_Freeze version"),
+              (r'^\s*VERSION = "([^"]+)"', "main.py", "application VERSION"),
+              (r'StringStruct\("FileVersion", "([^"]+)"\)', "packaging/version_info.txt", "FileVersion"),
+              (r'StringStruct\("ProductVersion", "([^"]+)"\)', "packaging/version_info.txt", "ProductVersion"),
+              (r'<\?define ProductVersion = "([^"]+)" \?>', "packaging/PaleoAST.wxs", "WiX ProductVersion"),
+          ]
+          for pattern, relative, label in checks:
+              match = re.search(pattern, (root / relative).read_text(encoding="utf-8"), re.MULTILINE)
+              if match is None or match.group(1) != version:
+                  raise SystemExit(f"{label} in {relative} does not match pyproject version {version!r}")
+          try:
+              numeric_version = tuple(int(part) for part in version.split("."))
+          except ValueError as exc:
+              raise SystemExit(f"pyproject version must be numeric: {version!r}") from exc
+          if len(numeric_version) != 3:
+              raise SystemExit(f"pyproject version must have three numeric components: {version!r}")
+          numeric_version = (*numeric_version, 0)
+          version_info = (root / "packaging/version_info.txt").read_text(encoding="utf-8")
+          for field in ("filevers", "prodvers"):
+              match = re.search(rf"\b{field}=\(([^)]+)\)", version_info)
+              values = tuple(int(part.strip()) for part in match.group(1).split(",")) if match else None
+              if values != numeric_version:
+                  raise SystemExit(f"{field} in packaging/version_info.txt does not match {numeric_version!r}")
+          lock = tomllib.loads((root / "uv.lock").read_text(encoding="utf-8"))
+          locked = next((item for item in lock["package"] if item["name"] == "paleoast"), None)
+          if locked is None or locked["version"] != version:
+              raise SystemExit(f"uv.lock paleoast version does not match {version!r}")
+          tag = os.environ.get("GITHUB_REF_NAME", "")
+          if tag.startswith("v") and tag[1:] != version:
+              raise SystemExit(f"Tag {tag!r} does not match pyproject version {version!r}")
+          print(f"version ok: {version}")
+          PY
+      - name: Ruff lint and format
+        run: |
+          python -m ruff check . --extend-exclude .superpowers
+          python -m ruff format --check . --extend-exclude .superpowers
+      - name: Mypy
+        run: python -m mypy --config-file pyproject.toml config/ models/ controllers/ stats/ ecology/ utils/ views/ paleoast_agent/
+      - name: Full test suite with coverage gate
+        env:
+          QT_QPA_PLATFORM: offscreen
+          MPLBACKEND: Agg
+        run: |
+          pytest tests/ tests_morpho3d_macroevolution/ -m "not cross_validation" -p no:cacheprovider --tb=short --cov --cov-report=xml
+          coverage report
+      - name: Agent Bridge and headless smoke
+        env:
+          QT_QPA_PLATFORM: offscreen
+          MPLBACKEND: Agg
+        run: |
+          pytest tests/views/test_agent_bridge.py tests/views/test_agent_dialogs.py tests/controllers/test_main_window_wiring.py -p no:cacheprovider --tb=short
+          python scripts/agent_smoke.py
+          paleoast-agent --help
+          paleoast-agent-mcp --help
+      - name: Build sdist and wheel
+        run: python -m build
+      - name: Check distribution metadata
+        run: python -m twine check dist/*
+      - uses: actions/upload-artifact@v7
+        with:
+          name: python-distributions
+          path: dist/*
+
+  build-windows:
+    name: Build Windows MSI and portable ZIP
+    needs: validate
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install application and PyInstaller build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[full,agent]" "pyinstaller>=6"
+      - name: Install WiX 3.14 build tools
+        shell: pwsh
+        run: |
+          $wixRoot = Join-Path $env:RUNNER_TEMP "wix3"
+          $archive = Join-Path $env:RUNNER_TEMP "wix314-binaries.zip"
+          Invoke-WebRequest -Uri "https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314-binaries.zip" -OutFile $archive
+          Expand-Archive -LiteralPath $archive -DestinationPath $wixRoot
+          if (!(Test-Path (Join-Path $wixRoot "candle.exe")) -or !(Test-Path (Join-Path $wixRoot "light.exe"))) {
+            throw "WiX 3.14 binaries are missing candle.exe or light.exe"
+          }
+          "WIX=$wixRoot" | Out-File -FilePath $env:GITHUB_ENV -Append
+      - name: Build frozen Windows application
+        run: python build_exe.py
+      - name: Build and validate MSI
+        run: python packaging/make_msi.py --validate
+      - name: Create and validate portable ZIP and verify MSI
+        shell: pwsh
+        run: |
+          @'
+          import tomllib
+          import zipfile
+          from pathlib import Path
+
+          version = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+          payload = Path("dist/PaleoAST")
+          archive = Path(f"dist/PaleoAST-{version}-windows-x64-portable.zip")
+          required_executables = ("PaleoAST.exe", "paleoast-agent.exe", "paleoast-agent-mcp.exe")
+          required_data_files = (
+              "_internal/data/astronomy/la04.npz",
+              "_internal/data/stratigraphy/lr04_5320ka.txt",
+          )
+          required_data_prefixes = ("_internal/data/examples/", "_internal/data/golden/")
+          for relative in (*required_executables, *required_data_files):
+              if not (payload / relative).is_file():
+                  raise SystemExit(f"frozen payload is missing {relative}")
+          for prefix in required_data_prefixes:
+              if not any(path.is_file() for path in (payload / prefix).rglob("*")):
+                  raise SystemExit(f"frozen payload has no files under {prefix}")
+          required_archive_files = (
+              "PaleoAST.exe",
+              "paleoast-agent.exe",
+              "paleoast-agent-mcp.exe",
+              "_internal/data/astronomy/la04.npz",
+              "_internal/data/stratigraphy/lr04_5320ka.txt",
+          )
+          required_archive_prefixes = ("_internal/data/examples/", "_internal/data/golden/")
+          with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
+              for path in sorted(payload.rglob("*")):
+                  if path.is_file():
+                      bundle.write(path, path.relative_to(payload).as_posix())
+              names = bundle.namelist()
+              if "PaleoAST.exe" not in names:
+                  raise SystemExit("portable ZIP is missing PaleoAST.exe")
+          with zipfile.ZipFile(archive) as bundle:
+              corrupt = bundle.testzip()
+              if corrupt is not None:
+                  raise SystemExit(f"portable ZIP failed CRC validation: {corrupt}")
+              names = bundle.namelist()
+              missing = [name for name in required_archive_files if name not in names]
+              if missing:
+                  raise SystemExit(f"portable ZIP is missing required files: {', '.join(missing)}")
+              for prefix in required_archive_prefixes:
+                  if not any(name.startswith(prefix) and not name.endswith("/") for name in names):
+                      raise SystemExit(f"portable ZIP has no files under {prefix}")
+          msi = Path(f"dist/PaleoAST-{version}-windows-x64.msi")
+          if not msi.is_file() or msi.stat().st_size == 0:
+              raise SystemExit(f"missing or empty MSI: {msi}")
+          with msi.open("rb") as handle:
+              if handle.read(8) != bytes.fromhex("D0CF11E0A1B11AE1"):
+                  raise SystemExit(f"MSI does not have an OLE compound file header: {msi}")
+          print(f"validated {msi.name} and {archive.name}")
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Smoke test frozen Agent entry points
+        shell: pwsh
+        run: |
+          & "./dist/PaleoAST/paleoast-agent.exe" --help
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "./dist/PaleoAST/paleoast-agent.exe" --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "./dist/PaleoAST/paleoast-agent-mcp.exe" --help
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/frozen_mcp_smoke.py --exe ./dist/PaleoAST/paleoast-agent-mcp.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-distributions
+          path: |
+            dist/PaleoAST-*-windows-x64.msi
+            dist/PaleoAST-*-windows-x64-portable.zip
+          if-no-files-found: error
+
+  publish-pypi:
+    name: Publish to PyPI with OIDC
+    needs: [validate, build-windows]
+    if: startsWith(github.ref, "refs/tags/v")
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/paleoast
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: python-distributions
+          path: dist
+      - name: Publish package
+        uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # v1.14.2
+
+  create-release:
+    name: Create GitHub Release
+    needs: [validate, publish-pypi, build-windows]
+    if: startsWith(github.ref, "refs/tags/v")
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: python-distributions
+          path: dist
+      - uses: actions/download-artifact@v8
+        with:
+          name: windows-distributions
+          path: dist
+      - name: Create release with generated notes and distributions
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: gh release create "$TAG" dist/* --generate-notes --title "Release $TAG"

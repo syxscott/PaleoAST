@@ -46,6 +46,7 @@ dev = [
     "setuptools>=68.0",
     "pytest>=7.4.4",
     "pytest-cov>=7.1.0",
+    "PyYAML>=6.0,<7",
     "mypy>=1.20.2",
     # Pinned for the same reason CI pins it: the formatter gate must not
       # move when ruff publishes a release. 0.16.x formats Python inside
@@ -59,6 +60,7 @@ dev = [
 ]
 agent = [
     "mcp>=1.26,<2",
+    "PyJWT[crypto]>=2.10,<3",
 ]
 # The R bridge is its own extra, NOT part of `dev`, on purpose.
 #

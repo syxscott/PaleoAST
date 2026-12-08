@@ -1,0 +1,32 @@
+# Install under /etc/systemd/system, create the paleoast user and project,
+# then run: systemctl daemon-reload && systemctl enable --now paleoast-agent-mcp
+# Optional bearer tokens belong in /etc/paleoast-agent.env, never in this unit.
+[Unit]
+Description=PaleoAST MCP Agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=paleoast
+Group=paleoast
+WorkingDirectory=/opt/paleoast
+EnvironmentFile=-/etc/paleoast-agent.env
+Environment=PYTHONUNBUFFERED=1
+Environment=MPLBACKEND=Agg
+Environment=QT_QPA_PLATFORM=offscreen
+ExecStart=/opt/paleoast/.venv/bin/paleoast-agent-mcp --project /srv/paleoast/project --transport streamable-http --host 127.0.0.1 --port 8765 --allowed-host 127.0.0.1:8765 --allowed-host localhost:8765 --allowed-origin http://127.0.0.1:8765 --allowed-origin http://localhost:8765
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/srv/paleoast
+CapabilityBoundingSet=
+AmbientCapabilities=
+LockPersonality=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

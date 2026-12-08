@@ -109,3 +109,18 @@ def test_reproducibility_payload_retains_software_and_artifact_set(tmp_path: Pat
     changed_artifacts = copy.deepcopy(manifest)
     changed_artifacts["artifacts"] = changed_artifacts["artifacts"][:-1]
     assert reproducibility_payload(record, changed_artifacts) != baseline
+
+
+def test_manifest_records_environment_and_plugin_fingerprint(tmp_path: Path) -> None:
+    work, record = run_pca(tmp_path, "demo")
+    manifest = read_manifest(work, record.run_id)
+
+    assert manifest["software"]["python"]
+    assert manifest["software"]["platform"]
+    assert manifest["software"]["machine"]
+    assert manifest["software"]["dependencies"]["numpy"]
+    assert manifest["software"]["plugin"]["module"]
+    assert manifest["software"]["plugin"]["qualname"]
+    assert manifest["software"]["plugin"]["source_sha256"]
+    assert record.software["dependencies"]["numpy"]
+    assert record.plugin["module"]

@@ -17,7 +17,9 @@ import pytest
 
 from models.data_matrix import DataMatrix
 from paleoast_agent.errors import AgentError
+from paleoast_agent.job_store import JobStore
 from paleoast_agent.jobs import JobManager, _analysis_worker, _Job, _workflow_worker
+from paleoast_agent.paths import normalized_path_key
 from paleoast_agent.project import ProjectStore
 from paleoast_agent.snapshots import SnapshotService
 from tests.paleoast_agent.figure_artifact_fixture import assert_figure_artifacts_not_blank, figure_artifact_plugin
@@ -136,6 +138,124 @@ def test_job_failure_is_not_success(tmp_path: Path) -> None:
         assert status["status"] == "failed"
         assert status["error"]["code"] == "analysis_not_found"
         assert status["record"] is None
+
+
+def test_submit_failure_removes_persisted_job(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    with job_manager(tmp_path) as jobs:
+
+        def fail_submit(*args: Any, **kwargs: Any) -> None:
+            raise RuntimeError("executor unavailable")
+
+        monkeypatch.setattr(jobs._executor, "submit", fail_submit)
+
+        with pytest.raises(AgentError) as caught:
+            jobs.submit_callable(return_worker, 1)
+
+        assert caught.value.code == "job_submit_failed"
+        assert JobStore(jobs.project_root).list()["total"] == 0
+
+
+def test_finish_persist_failure_keeps_state_consistent_and_releases_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with job_manager(tmp_path) as jobs:
+        job = _Job(
+            job_id="finish-failure",
+            status="running",
+            created_at=time.time(),
+            started_at=time.time(),
+            working_snapshot_id="agent_001",
+        )
+        job.started_monotonic = time.monotonic()
+        jobs._store.create(job.job_id, {"status": "running", "created_at": job.created_at})
+        jobs._jobs[job.job_id] = job
+        snapshot_key = normalized_path_key(job.working_snapshot_id)
+        jobs._active_snapshots.add(snapshot_key)
+
+        class RecordingLock:
+            released = False
+
+            def release(self) -> None:
+                self.released = True
+
+        snapshot_lock = RecordingLock()
+        job.snapshot_lock = snapshot_lock  # type: ignore[assignment]
+
+        def fail_update(*args: Any, **kwargs: Any) -> None:
+            raise OSError("disk full")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(jobs._store, "update", fail_update)
+            with pytest.raises(AgentError) as caught:
+                jobs._finish(job, "succeeded", result={"value": 1})
+
+            assert caught.value.code == "job_persist_failed"
+            assert job.status == "running"
+            assert jobs._store.get(job.job_id)["status"] == "running"
+            assert snapshot_lock.released is True
+            assert jobs._active_snapshots == set()
+            with pytest.raises(AgentError) as status_error:
+                jobs.status(job.job_id)
+            assert status_error.value.code == "job_persist_failed"
+            with pytest.raises(AgentError) as wait_error:
+                jobs.wait(job.job_id, timeout_s=0.01)
+            assert wait_error.value.code == "job_persist_failed"
+
+        job.status = "cancelled"
+        job.persistence_error = None
+
+
+def test_job_timestamps_use_wall_clock_and_match_persisted_values(tmp_path: Path) -> None:
+    before = time.time()
+    with job_manager(tmp_path) as jobs:
+        job_id = jobs.submit_callable(return_worker, 1)
+        created_at = jobs.status(job_id)["created_at"]
+        after_submit = time.time()
+        status = wait_for(jobs, job_id, {"succeeded", "failed"})
+        after_finish = time.time()
+
+        assert before <= created_at <= after_submit
+        assert status["started_at"] is not None
+        assert status["finished_at"] is not None
+        assert created_at <= status["started_at"] <= status["finished_at"] <= after_finish
+        stored = JobStore(jobs.project_root).get(job_id)
+        for field in ("created_at", "started_at", "finished_at"):
+            assert stored[field] == status[field]
+
+
+def test_timeout_uses_internal_monotonic_deadline(tmp_path: Path) -> None:
+    class EmptyOutput:
+        def get_nowait(self) -> dict[str, Any]:
+            raise queue.Empty
+
+        def get(self, timeout: float) -> dict[str, Any]:
+            raise queue.Empty
+
+    class OneTickProcess:
+        calls = 0
+
+        def is_alive(self) -> bool:
+            self.calls += 1
+            return self.calls == 1
+
+        def join(self, timeout: float | None = None) -> None:
+            return None
+
+    with job_manager(tmp_path) as jobs:
+        job = _Job(
+            job_id="monotonic-timeout",
+            status="running",
+            started_at=time.time(),
+            timeout_s=0.01,
+            output=EmptyOutput(),
+        )
+        job.started_monotonic = time.monotonic() - 1.0
+
+        outcome = jobs._supervise(job, OneTickProcess())
+
+        assert outcome[0] == "failed"
+        assert outcome[1] is not None
+        assert outcome[1]["code"] == "job_timeout"
 
 
 def test_running_job_can_be_cancelled(tmp_path: Path) -> None:
@@ -329,6 +449,7 @@ def test_final_drain_result_overrides_job_no_result(
         output = LateResultOutput()
         jobs._context = FakeContext(output)
         job = _Job(job_id="late-result")
+        jobs._store.create(job.job_id, {"created_at": time.time()})
         jobs._jobs[job.job_id] = job
 
         jobs._run(job, return_worker, ())
@@ -397,6 +518,61 @@ def test_cancelling_queued_job_never_starts_process(tmp_path: Path) -> None:
         assert cancelled["started_at"] is None
         assert cancelled["finished_at"] is not None
         assert not marker.exists()
+
+
+def test_external_cancel_marker_cancels_queued_job_before_worker_starts(tmp_path: Path) -> None:
+    marker = tmp_path / "externally-cancelled.started"
+    with job_manager(tmp_path, max_workers=1) as jobs:
+        blocker = jobs.submit_callable(sleep_worker, 30)
+        wait_for(jobs, blocker, {"running"})
+        queued = jobs.submit_callable(marker_sleep_worker, str(marker), 30)
+        assert jobs.status(queued)["status"] == "queued"
+
+        JobStore(jobs.project_root).request_cancel(queued)
+        cancelled = wait_for(jobs, queued, {"cancelled"}, timeout=2.0)
+
+        assert cancelled["started_at"] is None
+        assert not marker.exists()
+        assert not (jobs.project_root / ".paleoast" / "jobs" / f"{queued}.cancel").exists()
+        jobs.cancel(blocker)
+        wait_for(jobs, blocker, {"cancelled"})
+
+
+def test_run_consumes_queued_cancel_marker_before_process_start(tmp_path: Path) -> None:
+    marker = tmp_path / "run-marker-cancelled.started"
+    with job_manager(tmp_path, max_workers=1) as jobs:
+        blocker = jobs.submit_callable(sleep_worker, 30)
+        wait_for(jobs, blocker, {"running"})
+        jobs._watcher_stop.set()
+        jobs._watcher.join(timeout=2.0)
+        queued = jobs.submit_callable(marker_sleep_worker, str(marker), 30)
+
+        JobStore(jobs.project_root).request_cancel(queued)
+        jobs.cancel(blocker)
+        cancelled = wait_for(jobs, queued, {"cancelled"}, timeout=3.0)
+
+        assert cancelled["started_at"] is None
+        assert not marker.exists()
+        assert not (jobs.project_root / ".paleoast" / "jobs" / f"{queued}.cancel").exists()
+
+
+def test_close_cleans_up_when_terminal_persist_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    with job_manager(tmp_path) as jobs:
+        job = _Job(job_id="close-failure", created_at=time.time())
+        jobs._store.create(job.job_id, {"status": "queued", "created_at": job.created_at})
+        jobs._jobs[job.job_id] = job
+
+        def fail_update(*args: Any, **kwargs: Any) -> None:
+            raise OSError("disk full")
+
+        monkeypatch.setattr(jobs._store, "update", fail_update)
+
+        with pytest.raises(AgentError) as caught:
+            jobs.close()
+
+        assert caught.value.code == "job_persist_failed"
+        assert jobs._shutdown_complete is True
+        assert jobs._active_snapshots == set()
 
 
 def test_close_is_idempotent_and_cancels_active_work(tmp_path: Path) -> None:
@@ -611,6 +787,35 @@ def test_different_snapshots_run_concurrently(tmp_path: Path) -> None:
         wait_for(jobs, second_job, {"cancelled"})
 
 
+@pytest.mark.parametrize("recover_interrupted", [True, False])
+def test_manager_initialization_does_not_pollute_empty_root(tmp_path: Path, recover_interrupted: bool) -> None:
+    root = tmp_path / "empty"
+    root.mkdir()
+
+    with JobManager(root, recover_interrupted=recover_interrupted):
+        assert list(root.iterdir()) == []
+
+    assert list(root.iterdir()) == []
+
+
+def test_manager_initialized_on_empty_root_can_submit_after_project_creation(tmp_path: Path) -> None:
+    root = tmp_path / "empty"
+    root.mkdir()
+
+    with JobManager(root) as jobs:
+        assert list(root.iterdir()) == []
+        ProjectStore(root).create(
+            name="demo",
+            matrix=DataMatrix([[1.0, 2.0], [3.0, 5.0], [4.0, 9.0]], col_labels=["x", "y"]),
+        )
+
+        job_id = jobs.submit_callable(return_worker, 7)
+        status = wait_for(jobs, job_id, {"succeeded", "failed"})
+
+        assert status["status"] == "succeeded"
+        assert status["result"] == {"value": 7}
+
+
 @pytest.mark.parametrize("max_workers", [0, -1, 1.5, True])
 def test_invalid_max_workers_returns_typed_error(tmp_path: Path, max_workers: object) -> None:
     with pytest.raises(AgentError) as caught:
@@ -706,3 +911,70 @@ def test_workflow_worker_saves_figure_artifacts_once(tmp_path: Path, monkeypatch
     work = root / "snapshots" / "agent_001"
     assert_figure_artifacts_not_blank(work, record["run_id"])
     assert len(plugin.save_calls) == 1
+
+
+def test_job_status_is_persisted(tmp_path: Path) -> None:
+    with job_manager(tmp_path) as jobs:
+        job_id = jobs.submit_callable(return_worker, 7)
+        status = wait_for(jobs, job_id, {"succeeded", "failed"})
+        assert status["status"] == "succeeded"
+
+        stored = JobStore(jobs.project_root).get(job_id)
+        assert stored["status"] == "succeeded"
+        assert stored["result"] == {"value": 7}
+
+
+def test_stale_running_job_is_marked_interrupted(tmp_path: Path) -> None:
+    root = project(tmp_path)
+    JobStore(root).create("stale", {"status": "running", "created_at": time.time()})
+
+    with JobManager(root) as jobs:
+        status = jobs.status("stale")
+        assert status["status"] == "failed"
+        assert status["error"]["code"] == "job_interrupted"
+
+
+def test_recovery_does_not_interrupt_job_owned_by_live_manager(tmp_path: Path) -> None:
+    root = project(tmp_path)
+    with JobManager(root) as first:
+        job_id = first.submit_callable(sleep_worker, 30)
+        wait_for(first, job_id, {"running"})
+
+        with JobManager(root) as second:
+            assert second.status(job_id)["status"] == "running"
+            assert JobStore(root).get(job_id)["status"] == "running"
+
+        assert first.status(job_id)["status"] == "running"
+        first.cancel(job_id)
+        wait_for(first, job_id, {"cancelled"})
+
+
+def test_recovery_false_preserves_active_records(tmp_path: Path) -> None:
+    root = project(tmp_path)
+    JobStore(root).create("active", {"status": "running", "created_at": time.time()})
+
+    with JobManager(root, recover_interrupted=False) as jobs:
+        assert jobs.status("active")["status"] == "running"
+
+
+def test_job_list_uses_persisted_pagination(tmp_path: Path) -> None:
+    with job_manager(tmp_path) as jobs:
+        first = jobs.submit_callable(return_worker, 1)
+        second = jobs.submit_callable(return_worker, 2)
+        wait_for(jobs, first, {"succeeded", "failed"})
+        wait_for(jobs, second, {"succeeded", "failed"})
+
+        page = jobs.list(limit=1)
+        assert page["total"] == 2
+        assert len(page["items"]) == 1
+        assert page["next_offset"] == 1
+
+
+def test_external_cancel_marker_is_consumed(tmp_path: Path) -> None:
+    with job_manager(tmp_path) as jobs:
+        job_id = jobs.submit_callable(sleep_worker, 30)
+        wait_for(jobs, job_id, {"running"})
+        JobStore(jobs.project_root).request_cancel(job_id)
+
+        status = wait_for(jobs, job_id, {"cancelled"})
+        assert status["status"] == "cancelled"

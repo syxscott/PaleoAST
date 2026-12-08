@@ -363,6 +363,7 @@ def test_cleanup_drain_adopts_delayed_final_result(tmp_path: Path, monkeypatch: 
         jobs._context = FakeContext(output)
         monkeypatch.setattr(jobs, "_supervise", lambda job, process: ("cancelled", None, None))
         job = _Job(job_id="cleanup-delayed")
+        jobs._store.create(job.job_id, {"created_at": time.time()})
         jobs._jobs[job.job_id] = job
 
         jobs._run(job, lambda: None, ())

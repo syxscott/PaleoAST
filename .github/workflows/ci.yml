@@ -59,18 +59,24 @@ jobs:
       - run: mypy --config-file pyproject.toml config/ models/ controllers/ stats/ ecology/ utils/ views/ paleoast_agent/
 
   # =========================================================================
-  # Agent Integration (optional MCP SDK isolated from the PyQt/R matrix)
+  # Agent Integration across the full platform/Python matrix
   # =========================================================================
   agent:
-    name: Agent integration
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+    name: Agent integration (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python-version: ["3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python-version }}
       - name: Install system libraries for PyQt6 (Linux)
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y libegl1 libgl1 libxkbcommon-x11-0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-shape0 libxcb-xinerama0 libxcb-cursor0
@@ -99,6 +105,42 @@ jobs:
         run: python scripts/agent_smoke.py
       - run: paleoast-agent --help
       - run: paleoast-agent-mcp --help
+
+  # =========================================================================
+  # MCP Contract & Transport Gate
+  # =========================================================================
+  agent-contract:
+    name: MCP contract & transport
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install system libraries for PyQt6 (Linux)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libegl1 libgl1 libxkbcommon-x11-0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-shape0 libxcb-xinerama0 libxcb-cursor0
+      - run: pip install -e ".[dev,full,agent]"
+      - name: Verify MCP schemas, metadata, stdio and HTTP auth
+        env:
+          QT_QPA_PLATFORM: offscreen
+          MPLBACKEND: Agg
+        run: >
+          pytest tests/paleoast_agent/test_contracts.py
+          tests/paleoast_agent/test_http_transport.py
+          tests/paleoast_agent/test_mcp.py
+          -p no:cacheprovider --tb=short
+      - name: Verify CLI Job and headless project contracts
+        env:
+          QT_QPA_PLATFORM: offscreen
+          MPLBACKEND: Agg
+        run: >
+          pytest tests/paleoast_agent/test_cli.py
+          tests/paleoast_agent/test_job_store.py
+          tests/paleoast_agent/test_jobs.py
+          -p no:cacheprovider --tb=short
 
   # =========================================================================
   # Unit & Property Tests (full matrix)
@@ -132,10 +174,10 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[dev,full]"
-          pip install hypothesis  # property-based testing
+          pip install -e ".[dev,full,agent]"
 
-      # MCP has a hard SDK requirement and is gated only by the dedicated agent job.
+      # Agent dependencies are present in every matrix job, so the real MCP
+      # wire tests run with the rest of the full suite on all platforms.
       - name: Run tests (Linux/macOS)
         if: runner.os != 'Windows'
         env:
@@ -143,12 +185,12 @@ jobs:
           # 即抛 libEGL.so.1 ImportError (tests/*controller、views 全挂)
           QT_QPA_PLATFORM: ${{ runner.os == 'Linux' && 'offscreen' || 'cocoa' }}
         run: |
-          pytest tests/ tests_morpho3d_macroevolution/ --ignore=tests/paleoast_agent/test_mcp.py -m "not cross_validation"             --tb=short --cov --cov-report=xml
+          pytest tests/ tests_morpho3d_macroevolution/ -m "not cross_validation" --tb=short --cov --cov-report=xml
 
       - name: Run tests (Windows)
         if: runner.os == 'Windows'
         run: |
-          pytest tests/ tests_morpho3d_macroevolution/ --ignore=tests/paleoast_agent/test_mcp.py -m "not cross_validation"             --tb=short --cov --cov-report=xml
+          pytest tests/ tests_morpho3d_macroevolution/ -m "not cross_validation" --tb=short --cov --cov-report=xml
 
       - name: Upload coverage
         if: matrix.python-version == '3.12' && matrix.os == 'ubuntu-latest'

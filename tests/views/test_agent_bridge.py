@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import os
+import threading
+import time
 from contextlib import contextmanager
 
 import numpy as np
@@ -118,6 +120,20 @@ def _socket_request(app, socket, request):
     return json.loads(bytes(socket.readAll()).decode("utf-8").strip())
 
 
+def _socket_responses(app, socket, count):
+    buffer = b""
+    responses = []
+    while len(responses) < count:
+        while b"\n" in buffer:
+            line, _, buffer = buffer.partition(b"\n")
+            responses.append(json.loads(line.decode("utf-8")))
+            if len(responses) == count:
+                return responses
+        assert _wait_for(app, lambda: socket.bytesAvailable() > 0)
+        buffer += bytes(socket.readAll())
+    return responses
+
+
 def _audit_entries(root):
     return [json.loads(line) for line in (root / "audit.jsonl").read_text(encoding="utf-8").splitlines()]
 
@@ -180,6 +196,154 @@ def test_socket_malformed_json_returns_typed_error_and_closes(app, tmp_path):
             assert _wait_for(app, lambda: socket.state() == socket.SocketState.UnconnectedState)
         finally:
             socket.close()
+
+
+def test_slow_patch_preview_keeps_gui_event_loop_responsive(app, tmp_path, monkeypatch):
+    root, matrix = _patch_project(tmp_path)
+    original_preview = PatchService.preview
+    worker_threads = []
+
+    def slow_preview(project_root, patch_id):
+        worker_threads.append(threading.get_ident())
+        time.sleep(0.25)
+        return original_preview(project_root, patch_id)
+
+    monkeypatch.setattr(PatchService, "preview", staticmethod(slow_preview))
+    with _running_bridge(root, matrix) as bridge:
+        socket = _connect_socket(app, bridge)
+        try:
+            gui_thread = threading.get_ident()
+            timer_fired = []
+            QTimer.singleShot(50, lambda: timer_fired.append(True))
+            socket.write(
+                json.dumps(
+                    {"token": bridge.token, "method": "preview_patch", "params": {"patch_id": "agent_001"}}
+                ).encode("utf-8")
+                + b"\n"
+            )
+            assert socket.waitForBytesWritten(2000)
+            response = _socket_responses(app, socket, 1)[0]
+            assert response["ok"] is True
+            assert timer_fired == [True]
+            assert worker_threads and worker_threads[0] != gui_thread
+        finally:
+            socket.close()
+
+
+def test_socket_responses_preserve_per_client_order(app, tmp_path, monkeypatch):
+    root, matrix = _patch_project(tmp_path)
+    original_preview = PatchService.preview
+    calls = []
+
+    def staggered_preview(project_root, patch_id):
+        calls.append(patch_id)
+        if len(calls) == 1:
+            time.sleep(0.2)
+        return {**original_preview(project_root, patch_id), "call_order": len(calls)}
+
+    monkeypatch.setattr(PatchService, "preview", staticmethod(staggered_preview))
+    with _running_bridge(root, matrix) as bridge:
+        socket = _connect_socket(app, bridge)
+        try:
+            request = (
+                json.dumps(
+                    {"token": bridge.token, "method": "preview_patch", "params": {"patch_id": "agent_001"}}
+                ).encode("utf-8")
+                + b"\n"
+            )
+            socket.write(request + request)
+            assert socket.waitForBytesWritten(2000)
+            responses = _socket_responses(app, socket, 2)
+            assert [response["result"]["call_order"] for response in responses] == [1, 2]
+        finally:
+            socket.close()
+
+
+def test_close_waits_for_running_request_and_cancels_queued_request(app, tmp_path, monkeypatch):
+    root, matrix = _patch_project(tmp_path)
+    original_preview = PatchService.preview
+    entered = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    calls = []
+
+    def blocked_preview(project_root, patch_id):
+        calls.append(patch_id)
+        entered.set()
+        release.wait(2)
+        finished.set()
+        return original_preview(project_root, patch_id)
+
+    monkeypatch.setattr(PatchService, "preview", staticmethod(blocked_preview))
+    with _running_bridge(root, matrix) as bridge:
+        socket = _connect_socket(app, bridge)
+        release_timer = threading.Timer(0.4, release.set)
+        release_timer.start()
+        try:
+            request = (
+                json.dumps(
+                    {"token": bridge.token, "method": "preview_patch", "params": {"patch_id": "agent_001"}}
+                ).encode("utf-8")
+                + b"\n"
+            )
+            socket.write(request + request)
+            assert socket.waitForBytesWritten(2000)
+            assert _wait_for(app, entered.is_set, 1000)
+
+            started = time.monotonic()
+            bridge.close()
+            elapsed = time.monotonic() - started
+
+            assert elapsed >= 0.25
+            assert finished.is_set()
+            assert len(calls) == 1
+        finally:
+            release.set()
+            release_timer.join()
+            socket.close()
+
+
+def test_async_request_keeps_gui_state_and_approval_signal_on_gui_thread(app, tmp_path, monkeypatch):
+    root, matrix = _patch_project(tmp_path)
+    original_preview = PatchService.preview
+    gui_thread = threading.get_ident()
+    provider_threads = []
+    signal_threads = []
+
+    def project_provider():
+        provider_threads.append(threading.get_ident())
+        return matrix, {}
+
+    def slow_preview(project_root, patch_id):
+        time.sleep(0.1)
+        return original_preview(project_root, patch_id)
+
+    monkeypatch.setattr(PatchService, "preview", staticmethod(slow_preview))
+    bridge = AgentBridgeServer(project_provider)
+    bridge.start()
+    bridge.bind_project(root)
+    bridge.approval_requested.connect(lambda approval_id, preview: signal_threads.append(threading.get_ident()))
+    socket = _connect_socket(app, bridge)
+    try:
+        socket.write(
+            json.dumps(
+                {
+                    "token": bridge.token,
+                    "method": "request_apply_patch",
+                    "params": {"patch_id": "agent_001"},
+                }
+            ).encode("utf-8")
+            + b"\n"
+        )
+        assert socket.waitForBytesWritten(2000)
+        response = _socket_responses(app, socket, 1)[0]
+        assert response["ok"] is True
+        assert _wait_for(app, lambda: bool(signal_threads))
+        assert provider_threads and set(provider_threads) == {gui_thread}
+        assert signal_threads == [gui_thread]
+    finally:
+        socket.close()
+        bridge.close()
 
 
 def test_socket_oversized_request_is_closed(app, tmp_path):
@@ -303,6 +467,197 @@ def test_rebind_project_removes_previous_connection_file(app, tmp_path):
         bridge.close()
 
 
+def test_project_inspect_rejects_stale_prepared_request_after_rebind(app, tmp_path):
+    first_root, matrix = _project(tmp_path)
+    second_root = tmp_path / "second"
+    ProjectStore(second_root).create(name="second", matrix=matrix)
+    bridge = AgentBridgeServer(lambda: (matrix, {}))
+    bridge.start()
+    try:
+        bridge.bind_project(first_root)
+        failure, _, prepared = bridge._prepare_request(
+            {"token": bridge.token, "method": "project_inspect", "params": {}}, actor="agent"
+        )
+        assert failure is None and prepared is not None
+        bridge.bind_project(second_root)
+
+        response, approval = bridge._execute_prepared_request(prepared)
+
+        assert approval is None
+        assert response["ok"] is False
+        assert response["error"]["code"] == "stale_approval"
+    finally:
+        bridge.close()
+
+
+def test_async_approval_completion_keeps_gui_responsive(app, tmp_path, monkeypatch):
+    root, matrix = _patch_project(tmp_path)
+    gui_thread = threading.get_ident()
+    apply_threads = []
+    callback_threads = []
+    completed = []
+    original_apply = PatchService.apply
+
+    def slow_apply(*args, **kwargs):
+        apply_threads.append(threading.get_ident())
+        time.sleep(0.15)
+        return original_apply(*args, **kwargs)
+
+    monkeypatch.setattr(PatchService, "apply", staticmethod(slow_apply))
+    with _running_bridge(root, matrix) as bridge:
+        response = _request(bridge, "request_apply_patch", {"patch_id": "agent_001"})
+        approval_id = response["result"]["approval_id"]
+
+        def on_completed(_approval_id, result):
+            callback_threads.append(threading.get_ident())
+            completed.append(result)
+
+        started = time.monotonic()
+        bridge.complete_approval_async(approval_id, True, on_completed)
+        elapsed = time.monotonic() - started
+
+        assert elapsed < 0.1
+        assert _wait_for(app, lambda: bool(completed), timeout_ms=3000)
+        assert completed[0]["status"] == "applied"
+        assert apply_threads and apply_threads[0] != gui_thread
+        assert callback_threads == [gui_thread]
+
+
+def test_async_approval_rejects_rebind_while_transaction_runs(app, tmp_path, monkeypatch):
+    root, matrix = _patch_project(tmp_path)
+    second_root = tmp_path / "second"
+    ProjectStore(second_root).create(name="second", matrix=matrix)
+    started = threading.Event()
+    release = threading.Event()
+    original_apply = PatchService.apply
+
+    def blocked_apply(*args, **kwargs):
+        started.set()
+        assert release.wait(2)
+        return original_apply(*args, **kwargs)
+
+    monkeypatch.setattr(PatchService, "apply", staticmethod(blocked_apply))
+    with _running_bridge(root, matrix) as bridge:
+        response = _request(bridge, "request_apply_patch", {"patch_id": "agent_001"})
+        completed = []
+        bridge.complete_approval_async(
+            response["result"]["approval_id"], True, lambda _approval_id, result: completed.append(result)
+        )
+        assert started.wait(1)
+
+        with pytest.raises(AgentError) as caught:
+            bridge.bind_project(second_root)
+        assert caught.value.code == "approval_in_progress"
+
+        def unexpected_export(*args, **kwargs):
+            raise AssertionError("export must not start while an approval is in progress")
+
+        with monkeypatch.context() as export_patch:
+            export_patch.setattr(SnapshotService, "create", unexpected_export)
+            with pytest.raises(AgentError) as caught:
+                bridge.export_project(tmp_path / "third")
+            assert caught.value.code == "approval_in_progress"
+
+        release.set()
+        assert _wait_for(app, lambda: bool(completed), timeout_ms=3000)
+        assert completed[0]["status"] == "applied"
+
+
+def test_async_approval_does_not_overwrite_gui_edits(app, tmp_path, monkeypatch):
+    root, matrix = _patch_project(tmp_path)
+    gui_matrix = matrix.copy()
+    started = threading.Event()
+    release = threading.Event()
+    original_apply = PatchService.apply
+
+    def blocked_apply(*args, **kwargs):
+        started.set()
+        assert release.wait(2)
+        return original_apply(*args, **kwargs)
+
+    monkeypatch.setattr(PatchService, "apply", staticmethod(blocked_apply))
+    bridge = AgentBridgeServer(lambda: (gui_matrix, {}))
+    bridge.start()
+    bridge.bind_project(root)
+    try:
+        response = _request(bridge, "request_apply_patch", {"patch_id": "agent_001"})
+        completed = []
+        updated = []
+        bridge.project_updated.connect(lambda updated_matrix, results: updated.append((updated_matrix, results)))
+        bridge.complete_approval_async(
+            response["result"]["approval_id"], True, lambda _approval_id, result: completed.append(result)
+        )
+        assert started.wait(1)
+        gui_matrix.raw_data[0, 0] = 99.0
+        release.set()
+
+        assert _wait_for(app, lambda: bool(completed), timeout_ms=3000)
+        assert completed[0]["status"] == "applied"
+        assert completed[0]["notification_error"]["code"] == "gui_data_changed"
+        assert updated == []
+    finally:
+        release.set()
+        bridge.close()
+
+
+def test_close_suppresses_async_approval_callback(app, tmp_path, monkeypatch):
+    root, matrix = _patch_project(tmp_path)
+    started = threading.Event()
+    release = threading.Event()
+    original_apply = PatchService.apply
+
+    def blocked_apply(*args, **kwargs):
+        started.set()
+        assert release.wait(2)
+        return original_apply(*args, **kwargs)
+
+    monkeypatch.setattr(PatchService, "apply", staticmethod(blocked_apply))
+    bridge = AgentBridgeServer(lambda: (matrix, {}))
+    bridge.start()
+    bridge.bind_project(root)
+    response = _request(bridge, "request_apply_patch", {"patch_id": "agent_001"})
+    completed = []
+    bridge.complete_approval_async(
+        response["result"]["approval_id"], True, lambda _approval_id, result: completed.append(result)
+    )
+    assert started.wait(1)
+
+    release_timer = threading.Timer(0.05, release.set)
+    release_timer.start()
+    bridge.close()
+    release_timer.join()
+    app.processEvents()
+
+    assert completed == []
+
+
+def test_successful_apply_allows_immediate_rollback_request(app, tmp_path):
+    root, matrix = _patch_project(tmp_path)
+    state = {"matrix": matrix, "results": {}}
+    bridge = AgentBridgeServer(lambda: (state["matrix"], state["results"]))
+    bridge.start()
+    bridge.bind_project(root)
+    try:
+
+        def on_project_updated(updated_matrix, results):
+            state["matrix"] = updated_matrix
+            state["results"] = results
+
+        bridge.project_updated.connect(on_project_updated)
+        applied_response = _request(bridge, "request_apply_patch", {"patch_id": "agent_001"})
+        applied = bridge.complete_approval(applied_response["result"]["approval_id"], True)
+        assert applied["status"] == "applied"
+
+        rollback_response = _request(bridge, "request_rollback_patch", {"patch_id": "agent_001"})
+
+        assert rollback_response["ok"] is True, rollback_response
+        assert rollback_response["result"]["status"] == "pending"
+        rolled_back = bridge.complete_approval(rollback_response["result"]["approval_id"], True)
+        assert rolled_back["status"] == "rolled_back"
+    finally:
+        bridge.close()
+
+
 def test_apply_request_waits_for_user_approval(app, tmp_path):
     root, matrix = _patch_project(tmp_path)
     with _running_bridge(root, matrix) as bridge:
@@ -317,7 +672,7 @@ def test_apply_request_waits_for_user_approval(app, tmp_path):
         assert seen and not (root / "results" / "run_001.json").exists()
 
         completed = bridge.complete_approval(response["result"]["approval_id"], True)
-        assert completed["status"] == "applied", completed
+        assert completed["status"] == "applied", completed.get("error") or completed
         assert (root / "results" / "run_001.json").exists()
         assert updated and "run_001" in updated[0][1]
         assert updated[0][0] is not matrix

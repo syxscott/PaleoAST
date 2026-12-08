@@ -31,6 +31,7 @@ from .locking import SnapshotLock
 from .matrix_codec import encode_matrix
 from .paths import checked_output_path, publish_files
 from .project import ProjectStore, utc_now
+from .reproducibility import environment_fingerprint, plugin_fingerprint
 from .runs import RunRecord
 
 try:
@@ -174,6 +175,11 @@ class AnalysisService:
         if plugin is None:
             raise AgentError("analysis_not_found", f"Unknown analysis: {analysis}")
         normalized_params = self._validate_parameters(plugin, params, seed)
+        software = environment_fingerprint()
+        if APP_VERSION != "unknown":
+            software["paleoast"] = APP_VERSION
+        plugin_info = plugin_fingerprint(plugin)
+        software["plugin"] = plugin_info
 
         run_id = f"{utc_now().replace(':', '').replace('+', '')}_{uuid.uuid4().hex[:8]}"
         input_hash = sha256_bytes(dumps_canonical(encode_matrix(project.matrix)).encode("utf-8"))
@@ -227,6 +233,8 @@ class AnalysisService:
                 started_at=started_at,
                 finished_at=utc_now(),
                 duration_s=time.monotonic() - started_clock,
+                software=software,
+                plugin=plugin_info,
             )
             self._write(working_root, record, traceback.format_exc(), started_clock=started_clock)
             raise AgentError("analysis_failed", str(exc), {"run_id": run_id}) from exc
@@ -254,6 +262,8 @@ class AnalysisService:
             started_at=started_at,
             finished_at=utc_now(),
             duration_s=time.monotonic() - started_clock,
+            software=software,
+            plugin=plugin_info,
         )
         if not success:
             self._write(working_root, record, started_clock=started_clock)
@@ -346,7 +356,7 @@ class AnalysisService:
             "analysis": record.analysis,
             "params": record.params,
             "input_hash": record.input_hash,
-            "software": {"paleoast": APP_VERSION, "python": platform.python_version()},
+            "software": record.software or {"paleoast": APP_VERSION, "python": platform.python_version()},
             "started_at": record.started_at,
             "finished_at": record.finished_at,
             "duration_s": record.duration_s,

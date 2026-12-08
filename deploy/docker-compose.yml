@@ -1,0 +1,53 @@
+name: paleoast-agent
+
+# PALEOAST_PROJECT_ROOT is required and is mounted at /projects/default.
+# The host directory must be owned by (or writable by) PALEOAST_UID:PALEOAST_GID.
+# Defaults are 10001:10001; for example, create it with:
+#   sudo install -d -o "${PALEOAST_UID:-10001}" -g "${PALEOAST_GID:-10001}" "$PALEOAST_PROJECT_ROOT"
+
+services:
+  agent:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: paleoast-agent:local
+    user: "${PALEOAST_UID:-10001}:${PALEOAST_GID:-10001}"
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8765:8000"
+    environment:
+      PALEOAST_MCP_TOKEN: "${PALEOAST_MCP_TOKEN:?Set PALEOAST_MCP_TOKEN to a non-empty bearer token}"
+      MPLBACKEND: Agg
+      QT_QPA_PLATFORM: offscreen
+    volumes:
+      - "${PALEOAST_PROJECT_ROOT:?Set PALEOAST_PROJECT_ROOT to the host project directory}:/projects/default"
+    command:
+      - --project
+      - /projects/default
+      - --transport
+      - streamable-http
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      - --allowed-host
+      - 127.0.0.1:8765
+      - --allowed-host
+      - localhost:8765
+      - --allowed-origin
+      - http://127.0.0.1:8765
+      - --allowed-origin
+      - http://localhost:8765
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; r = urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2); assert r.status == 200; r.close()"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s

@@ -20,6 +20,8 @@ class RunRecord:
     finished_at: str = ""
     duration_s: float = 0.0
     payload: Any = field(default=None, repr=False)
+    software: dict[str, Any] = field(default_factory=dict)
+    plugin: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -36,4 +38,6 @@ class RunRecord:
             "started_at": self.started_at,
             "finished_at": self.finished_at,
             "duration_s": self.duration_s,
+            "software": self.software,
+            "plugin": self.plugin,
         }
