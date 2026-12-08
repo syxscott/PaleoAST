@@ -104,8 +104,8 @@ def test_oidc_verifier_accepts_valid_token_and_returns_access_token(
     [
         {"iss": "https://other-issuer.example"},
         {"aud": "other-audience"},
-        {"exp": int(time.time()) - 10},
-        {"nbf": int(time.time()) + 300},
+        pytest.param({"exp": lambda now: now - 10}, id="expired"),
+        pytest.param({"nbf": lambda now: now + 300}, id="not-yet-valid"),
         {"scope": "read"},
     ],
 )
@@ -115,8 +115,10 @@ def test_oidc_verifier_rejects_invalid_claims(
     overrides: dict[str, Any],
 ) -> None:
     verifier = _verifier(monkeypatch, signing_key, required_scopes=("read", "write"))
+    now = int(time.time())
+    resolved_overrides = {name: value(now) if callable(value) else value for name, value in overrides.items()}
 
-    assert asyncio.run(verifier.verify_token(_token(signing_key, _payload(**overrides)))) is None
+    assert asyncio.run(verifier.verify_token(_token(signing_key, _payload(**resolved_overrides)))) is None
 
 
 @pytest.mark.parametrize("claim", ["exp", "iss", "aud"])
