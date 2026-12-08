@@ -290,23 +290,35 @@ def test_real_bridge_client_responds_while_approval_slot_is_still_open(app, tmp_
         thread.join(3)
 
 
-@pytest.mark.parametrize(
-    "line",
-    [
-        rb'{"token":"\ud800","method":"project_inspect","params":{}}',
-        b'{"token":' + b"[" * 2000 + b"0" + b"]" * 2000 + b"}",
-    ],
-    ids=["lone-surrogate-token", "deeply-nested-json"],
-)
-def test_unauthenticated_malformed_requests_return_invalid_request_and_close(app, tmp_path, line):
+def test_unauthenticated_malformed_request_returns_invalid_request_and_close(app):
     matrix = DataMatrix([[1.0]], col_labels=["x"])
     bridge = AgentBridgeServer(lambda: (matrix, {}))
     bridge.start()
     try:
-        response, close_after_response = bridge._response_for_line(line)
+        response, close_after_response = bridge._response_for_line(
+            rb'{"token":"\ud800","method":"project_inspect","params":{}}'
+        )
         assert response["ok"] is False
         assert response["error"]["code"] == "invalid_request"
         assert close_after_response is True
+    finally:
+        bridge.close()
+
+
+def test_deeply_nested_json_is_handled_without_crashing(app):
+    matrix = DataMatrix([[1.0]], col_labels=["x"])
+    bridge = AgentBridgeServer(lambda: (matrix, {}))
+    bridge.start()
+    try:
+        line = b'{"token":' + b"[" * 2000 + b"0" + b"]" * 2000 + b"}"
+        response, close_after_response = bridge._response_for_line(line)
+        assert response["ok"] is False
+        code = response["error"]["code"]
+        # Python 3.13's JSON parser accepts this depth, so the request reaches
+        # token validation and is correctly unauthorized. Older versions
+        # reject it as invalid_request before authentication.
+        assert code in {"invalid_request", "unauthorized"}
+        assert close_after_response is (code == "invalid_request")
     finally:
         bridge.close()
 

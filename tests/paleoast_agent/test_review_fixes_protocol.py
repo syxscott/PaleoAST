@@ -242,6 +242,7 @@ def project_root(tmp_path: Path) -> Path:
 
 @pytest.fixture
 def server(project_root: Path):
+    pytest.importorskip("mcp.server.fastmcp", reason="optional MCP SDK is not installed")
     instance = mcp_adapter.build_server(project_root)
     try:
         yield instance
