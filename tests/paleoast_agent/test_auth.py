@@ -89,13 +89,14 @@ def test_oidc_verifier_accepts_valid_token_and_returns_access_token(
 ) -> None:
     requests = _install_oidc_http(monkeypatch, {"keys": [_jwk(signing_key, "key-1")]})
     verifier = auth.OIDCTokenVerifier(ISSUER, AUDIENCE, required_scopes=("read",))
+    payload = _payload()
 
-    access_token = asyncio.run(verifier.verify_token(_token(signing_key, _payload())))
+    access_token = asyncio.run(verifier.verify_token(_token(signing_key, payload)))
 
     assert isinstance(access_token, AccessToken)
     assert access_token.client_id == "client-123"
     assert access_token.scopes == ["read", "write"]
-    assert access_token.expires_at == _payload()["exp"]
+    assert access_token.expires_at == payload["exp"]
     assert requests == [ISSUER + "/.well-known/openid-configuration", ISSUER + "/jwks"]
 
 
