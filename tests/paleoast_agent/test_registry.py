@@ -5,11 +5,12 @@ import hashlib
 import json
 import multiprocessing
 import os
+import time
 from collections.abc import Iterator
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
-from threading import Barrier, Event
+from threading import Barrier, Event, Thread
 from types import SimpleNamespace
 from typing import Any
 
@@ -880,6 +881,45 @@ def _patch_windows_information_with_foreign_identity(monkeypatch: pytest.MonkeyP
         CloseHandle=real_kernel32.CloseHandle,
     )
     monkeypatch.setattr(ctypes, "WinDLL", lambda *args, **kwargs: proxy_kernel32)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows byte-range locks only occur on Windows")
+def test_windows_lock_waits_for_existing_byte_lock(tmp_path: Path) -> None:
+    import msvcrt
+
+    root = make_root(tmp_path)
+    registry = ProjectRegistry(tmp_path / "registry.json")
+    holder = registry_module._open_windows_lock_file(registry._lock_path())
+    started = Event()
+    errors: list[BaseException] = []
+
+    def add_project() -> None:
+        started.set()
+        try:
+            registry.add("alpha", root)
+        except BaseException as exc:
+            errors.append(exc)
+
+    worker = Thread(target=add_project)
+    locked = False
+    try:
+        msvcrt.locking(holder, msvcrt.LK_LOCK, 1)
+        locked = True
+        worker.start()
+        assert started.wait(timeout=1)
+        time.sleep(0.1)
+        msvcrt.locking(holder, msvcrt.LK_UNLCK, 1)
+        locked = False
+        worker.join(timeout=10)
+
+        assert not worker.is_alive()
+        assert errors == []
+        assert [item["project_id"] for item in registry.list()["projects"]] == ["alpha"]
+    finally:
+        if locked:
+            msvcrt.locking(holder, msvcrt.LK_UNLCK, 1)
+        os.close(holder)
+        worker.join(timeout=10)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows lock handles only occur on Windows")
