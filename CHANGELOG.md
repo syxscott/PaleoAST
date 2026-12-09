@@ -4,9 +4,21 @@ All notable changes to PaleoAST will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
-## [Unreleased]
+## [1.2.0] - 2026-12-09
 
 ### Added
+- **Hardened Agent runtime and operations** -- OIDC/JWKS verification,
+  scope enforcement, TLS configuration, rate limiting, `/healthz`,
+  `/metrics`, and trusted-proxy handling for the optional MCP server.
+- **Expanded MCP protocol support** -- prompts, completion, progress,
+  roots, sampling, elicitation, and a locked multi-project registry.
+- **Reproducibility and release evidence** -- artifact SHA-256 manifests,
+  semantic manifest/result cross-checks, environment lock export, a two-run
+  reproducibility matrix, frozen Windows EXE/MSI/portable-ZIP validation,
+  and official SDK reference clients.
+- **Deployment assets and broader CI** -- Docker, systemd, nginx, and
+  Windows Service definitions, plus Ubuntu/Windows/macOS CI across Python
+  3.11, 3.12, and 3.13.
 - **Headless Agent project core** (`paleoast_agent/`) -- versioned
   `paleoast_project_v1` projects, immutable snapshots and working copies,
   typed catalog-driven analyses, run records, figure artifacts, SHA-256

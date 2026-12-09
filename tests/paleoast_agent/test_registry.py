@@ -5,7 +5,6 @@ import hashlib
 import json
 import multiprocessing
 import os
-import time
 from collections.abc import Iterator
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import contextmanager
@@ -884,17 +883,25 @@ def _patch_windows_information_with_foreign_identity(monkeypatch: pytest.MonkeyP
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows byte-range locks only occur on Windows")
-def test_windows_lock_waits_for_existing_byte_lock(tmp_path: Path) -> None:
+def test_windows_lock_waits_for_existing_byte_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import msvcrt
 
     root = make_root(tmp_path)
     registry = ProjectRegistry(tmp_path / "registry.json")
     holder = registry_module._open_windows_lock_file(registry._lock_path())
-    started = Event()
+    lock_attempted = Event()
+    allow_lock = Event()
     errors: list[BaseException] = []
+    real_locking = msvcrt.locking
+
+    def controlled_locking(descriptor: int, mode: int, size: int) -> None:
+        if mode == msvcrt.LK_LOCK:
+            lock_attempted.set()
+            if not allow_lock.wait(timeout=5):
+                raise TimeoutError("test did not release the registry lock")
+        real_locking(descriptor, mode, size)
 
     def add_project() -> None:
-        started.set()
         try:
             registry.add("alpha", root)
         except BaseException as exc:
@@ -905,11 +912,12 @@ def test_windows_lock_waits_for_existing_byte_lock(tmp_path: Path) -> None:
     try:
         msvcrt.locking(holder, msvcrt.LK_LOCK, 1)
         locked = True
+        monkeypatch.setattr(msvcrt, "locking", controlled_locking)
         worker.start()
-        assert started.wait(timeout=1)
-        time.sleep(0.1)
+        assert lock_attempted.wait(timeout=1)
         msvcrt.locking(holder, msvcrt.LK_UNLCK, 1)
         locked = False
+        allow_lock.set()
         worker.join(timeout=10)
 
         assert not worker.is_alive()
@@ -918,8 +926,10 @@ def test_windows_lock_waits_for_existing_byte_lock(tmp_path: Path) -> None:
     finally:
         if locked:
             msvcrt.locking(holder, msvcrt.LK_UNLCK, 1)
+        allow_lock.set()
         os.close(holder)
-        worker.join(timeout=10)
+        if worker.ident is not None:
+            worker.join(timeout=10)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows lock handles only occur on Windows")
