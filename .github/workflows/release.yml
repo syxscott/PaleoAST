@@ -28,7 +28,7 @@ jobs:
       - name: Install project and release tools
         run: python -m pip install --upgrade pip build twine
       - name: Install project with test and Agent dependencies
-        run: python -m pip install -e ".[dev,full,agent]"
+        run: python -m pip install -e ".[dev,full,agent]" "PyQt6==6.11.0"
       - name: Verify version consistency and tag
         run: |
           python - <<'PY'
