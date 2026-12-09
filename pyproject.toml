@@ -56,7 +56,7 @@ dev = [
     # ``addopts`` below passes ``--hypothesis-show-statistics``. Without this
     # entry a fresh ``pip install -e .[dev]`` makes ``pytest`` fail at
     # collection with "unrecognized arguments: --hypothesis-show-statistics".
-    "hypothesis>=6.168.5",
+    "hypothesis>=6.170.29",
 ]
 agent = [
     "mcp>=1.26,<2",
