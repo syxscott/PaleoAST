@@ -176,6 +176,27 @@ def test_windows_release_installs_agent_and_validates_both_artifacts() -> None:
     assert any("windows-x64-portable.zip" in command for command in archive)
 
 
+def test_windows_release_uses_utf8_for_python_output() -> None:
+    windows = _job(_workflow(".github/workflows/release.yml"), "build-windows")
+    env = os.environ.copy()
+    env["PYTHONIOENCODING"] = "cp1252"
+    env.update({key: str(value) for key, value in windows.get("env", {}).items()})
+
+    result = subprocess.run(
+        [sys.executable, "-c", "print('PaleoAST 打包工具')"],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+        timeout=30,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.strip() == "PaleoAST 打包工具"
+
+
 def test_windows_release_validates_frozen_payload_and_archive_data() -> None:
     windows = _job(_workflow(".github/workflows/release.yml"), "build-windows")
     source = _inline_python(_step(windows, "Create and validate portable ZIP and verify MSI"))
