@@ -34,7 +34,7 @@ dependencies = [
 
 [project.optional-dependencies]
 full = [
-    "networkx>=3.4.2",
+    "networkx>=3.6.1",
     "psutil>=5.9.8",
     "scikit-learn>=1.7.2",
     "statsmodels>=0.15.0",
