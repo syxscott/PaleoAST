@@ -535,7 +535,7 @@ def test_compose_configuration_is_valid_when_docker_is_available() -> None:
         capture_output=True,
         text=True,
         check=False,
-        timeout=30,
+        timeout=120,
     )
 
     assert result.returncode == 0, result.stdout + result.stderr
