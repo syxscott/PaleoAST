@@ -15,7 +15,7 @@ analyses:            215
   compared with R:    29  (13%)   EXACT -- declared per file
   golden reference:   94  (44%)   inferred
   property test:      43  (20%)   inferred
-  unit test:         135  (63%)   inferred
+  unit test:         136  (63%)   inferred
   no test at all:      0  (0%)   inferred
   R + (gold|prop):    19  (9%)
   UNIT TEST ONLY:     71  (33%)   <- the gap (lower bound)
@@ -167,7 +167,7 @@ univariate              16   16       0
 | `taner_filter` | time-series | `stratigraphy.filtering` |  | x |  |  |
 | `bandpass_filter` | time-series | `stratigraphy.filtering` |  | x |  |  |
 | `change_points` | time-series | `stratigraphy.change_points` |  | x |  |  |
-| `emd` | time-series | `stratigraphy.emd` |  | x |  |  |
+| `emd` | time-series | `stratigraphy.emd` |  | x |  | x |
 | `eemd` | time-series | `stratigraphy.emd` |  | x |  |  |
 | `pda` | time-series | `stratigraphy.pda` |  | x |  |  |
 | `interpolate_series` | time-series | `stratigraphy.series_tools` |  |  | x |  |

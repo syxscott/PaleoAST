@@ -21,15 +21,8 @@ Author: PaleoAST Development Team
 
 from __future__ import annotations
 
+import sys
 import threading
-
-# PyQt6 imports - must be available (i18n initialized after QApplication)
-try:
-    from PyQt6.QtCore import QObject, pyqtSignal
-
-    _HAS_QT = True
-except ImportError:
-    _HAS_QT = False
 
 
 class _TranslatorBase:
@@ -73,74 +66,56 @@ class _TranslatorBase:
             return text
 
 
-if _HAS_QT:
-
-    class _Translator(QObject, _TranslatorBase):
-        """Qt-enabled translator with language change signal.
-
-        QObject initialization is deferred until a QApplication exists,
-        so the singleton can be created early (e.g. at import time)
-        without crashing.
-        """
-
-        language_changed = pyqtSignal(str)
-
-        def __init__(self):
-            _TranslatorBase.__init__(self)
-            self._qt_init_done = False
-            self._try_init_qt()
-
-        def _try_init_qt(self) -> None:
-            if self._qt_init_done:
-                return
-            try:
-                from PyQt6.QtWidgets import QApplication
-
-                if QApplication.instance() is not None:
-                    QObject.__init__(self)
-                    self._qt_init_done = True
-            except Exception:
-                pass
-
-        def set_language(self, lang: str) -> None:
-            self._try_init_qt()
-            with self._lock:
-                old = self._current_lang
-                self._current_lang = lang
-            if old != lang and self._qt_init_done:
-                self.language_changed.emit(lang)
-else:
-
-    class _Translator(_TranslatorBase):
-        pass
+_Translator = _TranslatorBase
 
 
 # Module-level singleton
-_translator: _Translator | None = None
+_translator: _TranslatorBase | None = None
 _init_lock = threading.Lock()
 
 
-def _get_or_create_translator() -> _Translator:
+def _create_translator() -> _TranslatorBase:
+    qt_widgets = sys.modules.get("PyQt6.QtWidgets")
+    qapplication = getattr(qt_widgets, "QApplication", None)
+    if qapplication is None or qapplication.instance() is None:
+        return _TranslatorBase()
+
+    from PyQt6.QtCore import QObject, pyqtSignal
+
+    class _QtTranslator(QObject, _TranslatorBase):
+        language_changed = pyqtSignal(str)
+
+        def __init__(self) -> None:
+            _TranslatorBase.__init__(self)
+            QObject.__init__(self)
+
+        def set_language(self, lang: str) -> None:
+            with self._lock:
+                old = self._current_lang
+                self._current_lang = lang
+            if old != lang:
+                self.language_changed.emit(lang)
+
+    return _QtTranslator()
+
+
+def _get_or_create_translator() -> _TranslatorBase:
     global _translator
     if _translator is None:
         with _init_lock:
             if _translator is None:
-                _translator = _Translator()
+                _translator = _create_translator()
     return _translator
 
 
 def _reset_translator() -> None:
-    """Reset the singleton so it re-initializes with Qt on next access.
-
-    Called after QApplication is created to ensure the translator
-    picks up the QObject base class.
-    """
+    """Reset the singleton, enabling Qt signals when QApplication exists."""
     global _translator
     with _init_lock:
-        _translator = None
+        _translator = _create_translator()
 
 
-def get_translator() -> _Translator:
+def get_translator() -> _TranslatorBase:
     """Get the singleton translator instance."""
     return _get_or_create_translator()
 

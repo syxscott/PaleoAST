@@ -120,6 +120,16 @@ hiddenimports = [
     "matplotlib.backends",
     "matplotlib.backends.backend_qtagg",
     "psutil",
+    # Headless Agent entry points and their dynamically imported transports.
+    "paleoast_agent",
+    "paleoast_agent.cli",
+    "paleoast_agent.mcp",
+    "paleoast_agent.auth",
+    "paleoast_agent.operations",
+    "paleoast_agent.http_runtime",
+    "paleoast_agent.http_transport",
+    "paleoast_agent.job_store",
+    "paleoast_agent.registry",
 ]
 
 # =============================================================================
@@ -135,6 +145,11 @@ datas = [
     # i18n 翻译文件
     (str(PROJECT_ROOT / "config" / "i18n" / "translations_en.py"), "config/i18n"),
     (str(PROJECT_ROOT / "config" / "i18n" / "translations_zh.py"), "config/i18n"),
+    # Runtime data resolved through importlib.resources by data/loader.py
+    (str(PROJECT_ROOT / "data" / "astronomy" / "la04.npz"), "data/astronomy"),
+    (str(PROJECT_ROOT / "data" / "stratigraphy" / "lr04_5320ka.txt"), "data/stratigraphy"),
+    (str(PROJECT_ROOT / "data" / "examples" / "*"), "data/examples"),
+    (str(PROJECT_ROOT / "data" / "golden" / "*"), "data/golden"),
 ]
 
 # =============================================================================
@@ -195,6 +210,11 @@ for module_name in ("sklearn.utils", "scipy.spatial", "scipy.stats"):
     except Exception:
         pass
 
+try:
+    hiddenimports.extend(collect_submodules("paleoast_agent"))
+except Exception as _exc:  # pragma: no cover - build-time safety net
+    print("[spec] WARNING: could not collect paleoast_agent submodules: %r" % (_exc,))
+
 # 收集 PyQt6 数据文件
 try:
     from PyInstaller.utils.hooks import collect_data_files
@@ -210,7 +230,11 @@ except Exception:
 # =============================================================================
 
 a = Analysis(
-    [str(PROJECT_ROOT / "main.py")],
+    [
+        str(PROJECT_ROOT / "main.py"),
+        str(PROJECT_ROOT / "packaging/agent_entry.py"),
+        str(PROJECT_ROOT / "packaging/mcp_entry.py"),
+    ],
     pathex=[str(PROJECT_ROOT)],
     binaries=qt_binaries,
     datas=datas,
@@ -289,9 +313,23 @@ pyz = PYZ(a.pure, a.zipped_data, cipher=None)
 # EXE 可执行文件
 # =============================================================================
 
+# Analysis collects every entry point into one shared PYZ, but each bootloader
+# must receive only its own program script (plus PyInstaller's runtime hooks).
+# Script TOC names are the source basenames: main, agent_entry and mcp_entry.
+_ENTRY_SCRIPT_NAMES = {"main", "agent_entry", "mcp_entry"}
+
+
+def _scripts_for(entry_name):
+    return [
+        entry
+        for entry in a.scripts
+        if entry[0] not in _ENTRY_SCRIPT_NAMES or entry[0] == entry_name
+    ]
+
+
 exe = EXE(
     pyz,
-    a.scripts,
+    _scripts_for("main"),
     [],
     exclude_binaries=True,
     name="PaleoAST",
@@ -309,12 +347,54 @@ exe = EXE(
     version=version_file,
 )
 
+agent_exe = EXE(
+    pyz,
+    _scripts_for("agent_entry"),
+    [],
+    exclude_binaries=True,
+    name="paleoast-agent",
+    debug=False,
+    bootloader_ignore_signals=False,
+    strip=False,
+    upx=True,
+    console=True,
+    disable_windowed_traceback=False,
+    argv_emulation=False,
+    target_arch=None,
+    codesign_identity=None,
+    entitlements_file=None,
+    icon=str(PROJECT_ROOT / "logo.png") if (PROJECT_ROOT / "logo.png").exists() else None,
+    version=version_file,
+)
+
+mcp_exe = EXE(
+    pyz,
+    _scripts_for("mcp_entry"),
+    [],
+    exclude_binaries=True,
+    name="paleoast-agent-mcp",
+    debug=False,
+    bootloader_ignore_signals=False,
+    strip=False,
+    upx=True,
+    console=True,
+    disable_windowed_traceback=False,
+    argv_emulation=False,
+    target_arch=None,
+    codesign_identity=None,
+    entitlements_file=None,
+    icon=str(PROJECT_ROOT / "logo.png") if (PROJECT_ROOT / "logo.png").exists() else None,
+    version=version_file,
+)
+
 # =============================================================================
 # 收集文件到输出目录
 # =============================================================================
 
 coll = COLLECT(
     exe,
+    agent_exe,
+    mcp_exe,
     a.binaries,
     a.zipfiles,
     a.datas,

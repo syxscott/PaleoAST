@@ -1807,6 +1807,23 @@ class BuiltinAnalysisPlugin(AnalysisPlugin):
         """Cache under the catalog name."""
         return f"{self._entry.name}_result"
 
+    def parameter_signature(self) -> inspect.Signature:
+        """Return caller-supplied parameters, excluding sheet data and variadics."""
+        method = self._callable()
+        try:
+            signature = inspect.signature(method, eval_str=True)
+        except (NameError, TypeError):
+            signature = inspect.signature(method)
+        data_slots = set(data_slot_names(signature, self._entry.data_slots))
+        parameters = [
+            parameter
+            for name, parameter in signature.parameters.items()
+            if name != "self"
+            and name not in data_slots
+            and parameter.kind not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+        ]
+        return signature.replace(parameters=parameters)
+
     def _resolve(self) -> Any:
         """Import and instantiate the wrapped analyzer, once.
 

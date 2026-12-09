@@ -5,6 +5,35 @@ Chinese Translation Dictionary for PaleoAST
 """
 
 TRANSLATIONS = {
+    # Agent 集成
+    "Agent Patch Preview": "Agent 补丁预览",
+    "Agent Data Export": "Agent 数据导出",
+    "The exported project includes the current matrix, metadata, cached results, and project files. An Agent may send this data to its model provider. Continue?": "导出的项目包含当前矩阵、元数据、缓存结果和项目文件。Agent 可能将这些数据发送到其模型提供商。是否继续？",
+    "Warnings": "警告",
+    "Rollback Agent Patch": "回滚 Agent 补丁",
+    "Rollback Agent Patch...": "回滚 Agent 补丁...",
+    "Restore the project state from before patch {0}?": "是否恢复补丁 {0} 之前的项目状态？",
+    "Patch Rolled Back": "补丁已回滚",
+    "Patch: {0}": "补丁：{0}",
+    "Operation": "操作",
+    "Path": "路径",
+    "SHA-256": "SHA-256",
+    "Apply Patch": "应用补丁",
+    "Export Agent Project": "导出 Agent 项目",
+    "Export Agent Project...": "导出 Agent 项目...",
+    "Preview Agent Patch": "预览 Agent 补丁",
+    "Preview Agent Patch...": "预览 Agent 补丁...",
+    "Agent Project Exported": "Agent 项目已导出",
+    "Agent Project Error": "Agent 项目错误",
+    "Agent Bridge is unavailable.": "Agent Bridge 不可用。",
+    "Patch Apply Failed": "补丁应用失败",
+    "Patch Rollback Failed": "补丁回滚失败",
+    "JSON Files (*.json)": "JSON 文件 (*.json)",
+    "No project is bound to the GUI Bridge": "尚未向 GUI Bridge 绑定项目。",
+    "Selected JSON must resolve to the bound project's patches/<patch_id>.json file.": "所选 JSON 必须解析到当前绑定项目的 patches/<patch_id>.json 文件。",
+    "The selected patch JSON does not exist.": "所选补丁 JSON 文件不存在。",
+    "Agent request failed.": "Agent 请求失败。",
+    "Unexpected Agent UI error": "意外的 Agent 界面错误。",
     # ============================================================
     # Main Window
     # ============================================================

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "paleoast"
-version = "1.1.2"
+version = "1.2.0"
 description = "Paleontological Advanced Statistical Toolkit - Professional desktop application for paleontological data analysis"
 readme = "README.md"
 license = {text = "MIT"}
@@ -43,8 +43,10 @@ full = [
     "xlrd>=2.0.2",
 ]
 dev = [
+    "setuptools>=68.0",
     "pytest>=7.4.4",
     "pytest-cov>=7.1.0",
+    "PyYAML>=6.0,<7",
     "mypy>=1.20.2",
     # Pinned for the same reason CI pins it: the formatter gate must not
       # move when ruff publishes a release. 0.16.x formats Python inside
@@ -55,6 +57,10 @@ dev = [
     # entry a fresh ``pip install -e .[dev]`` makes ``pytest`` fail at
     # collection with "unrecognized arguments: --hypothesis-show-statistics".
     "hypothesis>=6.168.5",
+]
+agent = [
+    "mcp>=1.26,<2",
+    "PyJWT[crypto]>=2.10,<3",
 ]
 # The R bridge is its own extra, NOT part of `dev`, on purpose.
 #
@@ -97,6 +103,8 @@ paleoast = "main:main"
 # instead of whatever spreadsheet happens to be open, and that a long
 # run is not sitting behind a window that can be closed by accident.
 paleoast-run = "utils.script_cli:main"
+paleoast-agent = "paleoast_agent.cli:main"
+paleoast-agent-mcp = "paleoast_agent.mcp:main"
 
 [tool.setuptools]
 # ``main.py`` and ``plot_export.py`` are top-level modules, not packages.
@@ -132,6 +140,7 @@ include = [
     "models*",
     "morpho3d*",
     "morphometrics*",
+    "paleoast_agent*",
     "parsers*",
     "phylogenetics*",
     "plugins*",
@@ -213,6 +222,7 @@ known-first-party = [
     "stats", "morphometrics", "morpho3d", "stratigraphy",
     "visualization", "utils", "phylogenetics", "macroevolution",
     "parsers", "hpc", "reporting", "state_machine",
+    "paleoast_agent",
 ]
 
 # =============================================================================
@@ -350,6 +360,7 @@ source = [
     "utils",
     "views",
     "visualization",
+    "paleoast_agent",
 ]
 omit = [
     "tests*",
