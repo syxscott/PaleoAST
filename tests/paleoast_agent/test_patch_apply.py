@@ -497,17 +497,15 @@ def test_apply_delete_unlinks_symlink_without_deleting_target(tmp_path):
     target = root / "data" / "target.txt"
     link = root / "data" / "link.txt"
     target.write_text("target", encoding="utf-8")
-    link.write_text("target", encoding="utf-8")
+    try:
+        link.symlink_to("target.txt")
+    except OSError:
+        pytest.skip("symlink creation is not permitted on this host")
     snapshots = SnapshotService(store)
     snapshots.create("base_001")
     work = snapshots.create_working_copy("base_001", "agent_001")
     (work / "data" / "link.txt").unlink()
     PatchService.create(root, "base_001", "agent_001", "agent_001")
-    link.unlink()
-    try:
-        link.symlink_to("target.txt")
-    except OSError:
-        pytest.skip("symlink creation is not permitted on this host")
 
     PatchService.apply(root, "agent_001", "approval_001")
 

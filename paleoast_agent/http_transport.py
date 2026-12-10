@@ -150,6 +150,13 @@ class HttpTransportConfig:
             raise ValueError("oidc_issuer must use HTTPS except for loopback hosts")
         if not self.oidc_audience:
             raise ValueError("oidc_audience must be a non-empty string")
+        if self.host in _WILDCARD_HOSTS and self.public_url is None:
+            raise ValueError("OIDC authentication on wildcard hosts requires public_url for resource binding")
+        resource_server_url = self._resource_server_url()
+        if resource_server_url is not None:
+            from .auth import _validated_http_url
+
+            _validated_http_url(resource_server_url, "resource_server_url", allow_http=True)
 
     def _validate_rate_limit(self) -> None:
         if self.rate_limit_per_minute is None:
@@ -236,6 +243,11 @@ class HttpTransportConfig:
         scheme = "https" if self.tls_cert is not None else "http"
         return f"{scheme}://{url_host}:{self.port}"
 
+    def _resource_server_url(self) -> str | None:
+        if self.public_url is None and self.host in _WILDCARD_HOSTS:
+            return None
+        return self.public_url or self._listener_url()
+
     def fastmcp_kwargs(self) -> dict[str, Any]:
         self.validate()
 
@@ -256,7 +268,7 @@ class HttpTransportConfig:
         from mcp.server.auth.settings import AuthSettings
 
         url = self.public_url or self._listener_url()
-        resource_server_url = None if self.public_url is None and self.host in _WILDCARD_HOSTS else url
+        resource_server_url = self._resource_server_url()
         if self.token:
             kwargs["token_verifier"] = StaticTokenVerifier(self.token)
             kwargs["auth"] = AuthSettings(issuer_url=url, resource_server_url=resource_server_url)
@@ -267,6 +279,7 @@ class HttpTransportConfig:
                 self.oidc_issuer or "",
                 self.oidc_audience or "",
                 required_scopes=self.oidc_scopes,
+                resource_server_url=resource_server_url,
             )
             kwargs["auth"] = AuthSettings(
                 issuer_url=self.oidc_issuer or "",

@@ -13,7 +13,8 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
 from starlette.applications import Starlette
-from starlette.responses import PlainTextResponse
+from starlette.datastructures import Headers
+from starlette.responses import JSONResponse, PlainTextResponse
 from starlette.routing import Route
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
@@ -31,6 +32,24 @@ class FakeFastMCP:
 
     def sse_app(self) -> Starlette:
         return self.app
+
+
+class RequireBearerMiddleware:
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] == "http" and Headers(scope=scope).get("authorization") != "Bearer top-secret":
+            await JSONResponse({"detail": "unauthorized"}, status_code=401)(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
+
+
+class AuthenticatedFakeFastMCP(FakeFastMCP):
+    def streamable_http_app(self) -> Starlette:
+        app = super().streamable_http_app()
+        app.add_middleware(RequireBearerMiddleware)
+        return app
 
 
 def _capture_run(
@@ -71,6 +90,99 @@ async def _request(
     transport = httpx.ASGITransport(app=app, client=client_addr)
     async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
         return await client.request(method, path, headers=headers)
+
+
+def test_cors_preflight_allows_configured_origin_without_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
+    origin = "https://paleoast.example"
+    config = HttpTransportConfig(token="top-secret", allowed_origins=(origin,))
+    captured = _capture_run(monkeypatch, AuthenticatedFakeFastMCP(), config)
+
+    response = asyncio.run(
+        _request(
+            captured["app"],
+            "/mcp",
+            method="OPTIONS",
+            headers={
+                "Origin": origin,
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "authorization,content-type,mcp-session-id",
+            },
+        )
+    )
+
+    assert response.status_code == 200
+    assert response.headers["access-control-allow-origin"] == origin
+    assert "POST" in {item.strip() for item in response.headers["access-control-allow-methods"].split(",")}
+    allowed_headers = {item.strip().lower() for item in response.headers["access-control-allow-headers"].split(",")}
+    assert {"authorization", "content-type", "mcp-session-id"} <= allowed_headers
+    assert "access-control-allow-credentials" not in response.headers
+
+    unauthenticated = asyncio.run(_request(captured["app"], "/mcp", headers={"Origin": origin}))
+    assert unauthenticated.status_code == 401
+
+
+@pytest.mark.parametrize(
+    ("origin", "expected_status"),
+    [
+        ("http://localhost:3000", 200),
+        ("http://127.0.0.1:5173", 200),
+        ("http://[::1]:8080", 200),
+        ("http://localhost.evil:3000", 400),
+        ("http://127.0.0.1.evil:5173", 400),
+        ("http://[::1].evil:8080", 400),
+    ],
+)
+def test_cors_preflight_matches_default_loopback_origins_with_explicit_ports(
+    monkeypatch: pytest.MonkeyPatch, origin: str, expected_status: int
+) -> None:
+    captured = _capture_run(monkeypatch, FakeFastMCP(), HttpTransportConfig())
+
+    response = asyncio.run(
+        _request(
+            captured["app"],
+            "/mcp",
+            method="OPTIONS",
+            headers={"Origin": origin, "Access-Control-Request-Method": "POST"},
+        )
+    )
+
+    assert response.status_code == expected_status
+    if expected_status == 200:
+        assert response.headers["access-control-allow-origin"] == origin
+    else:
+        assert "access-control-allow-origin" not in response.headers
+
+
+@pytest.mark.parametrize(
+    ("origin", "method", "requested_headers"),
+    [
+        ("https://evil.example", "POST", "content-type"),
+        ("https://paleoast.example", "PUT", "content-type"),
+        ("https://paleoast.example", "POST", "x-not-allowed"),
+    ],
+)
+def test_cors_preflight_rejects_unconfigured_origin_method_or_header(
+    monkeypatch: pytest.MonkeyPatch, origin: str, method: str, requested_headers: str
+) -> None:
+    config = HttpTransportConfig(token="top-secret", allowed_origins=("https://paleoast.example",))
+    captured = _capture_run(monkeypatch, AuthenticatedFakeFastMCP(), config)
+
+    response = asyncio.run(
+        _request(
+            captured["app"],
+            "/mcp",
+            method="OPTIONS",
+            headers={
+                "Origin": origin,
+                "Access-Control-Request-Method": method,
+                "Access-Control-Request-Headers": requested_headers,
+            },
+        )
+    )
+
+    assert response.status_code == 400
+    if origin != "https://paleoast.example":
+        assert "access-control-allow-origin" not in response.headers
 
 
 def _write_tls_files(tmp_path: Path) -> tuple[Path, Path]:
@@ -298,6 +410,7 @@ def test_oidc_transport_configuration_builds_verifier_and_scopes() -> None:
         oidc_issuer="https://issuer.example",
         oidc_audience="paleoast-agent",
         oidc_scopes=("read", "write"),
+        public_url="https://paleoast.example/mcp",
         allowed_hosts=("paleoast.example:*",),
     )
 

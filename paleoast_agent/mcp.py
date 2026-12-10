@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import functools
+import hashlib
 import inspect
 import json
 import os
@@ -12,7 +14,7 @@ import threading
 from collections.abc import Callable, Mapping
 from contextvars import ContextVar
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, BinaryIO
 from urllib.parse import quote, unquote
 
 from .audit import audited_call
@@ -118,8 +120,14 @@ def _tool_error_envelope_type() -> type[Any]:
     return ToolErrorEnvelope
 
 
+def _tool_io_error(exc: OSError) -> AgentError:
+    if isinstance(exc, PermissionError):
+        return AgentError("permission_denied", "Filesystem permission denied")
+    return AgentError("io_error", str(exc) or "IO operation failed")
+
+
 def _project_aware_tool(func: Callable[..., Any], scopes: tuple[str, ...]) -> Callable[..., Any]:
-    from .auth import enforce_scopes
+    from .auth import InsufficientScopeError, enforce_scopes
 
     guarded = enforce_scopes(scopes)(func) if scopes else func
     signature = inspect.signature(guarded, eval_str=True)
@@ -153,9 +161,11 @@ def _project_aware_tool(func: Callable[..., Any], scopes: tuple[str, ...]) -> Ca
                 return await guarded(*args, **kwargs)
             except AgentError as exc:
                 return {"error": exc.to_dict()}
-            except PermissionError:
+            except InsufficientScopeError:
                 error = AgentError("insufficient_scope", "Required OIDC scopes are missing")
                 return {"error": error.to_dict()}
+            except OSError as exc:
+                return {"error": _tool_io_error(exc).to_dict()}
             finally:
                 _CURRENT_PROJECT_ID.reset(token)
 
@@ -176,9 +186,11 @@ def _project_aware_tool(func: Callable[..., Any], scopes: tuple[str, ...]) -> Ca
             return guarded(*args, **kwargs)
         except AgentError as exc:
             return {"error": exc.to_dict()}
-        except PermissionError:
+        except InsufficientScopeError:
             error = AgentError("insufficient_scope", "Required OIDC scopes are missing")
             return {"error": error.to_dict()}
+        except OSError as exc:
+            return {"error": _tool_io_error(exc).to_dict()}
         finally:
             _CURRENT_PROJECT_ID.reset(token)
 
@@ -219,16 +231,90 @@ def _pagination(limit: int, offset: int) -> tuple[int, int]:
     return limit, offset
 
 
+def _reject_multiple_hardlinks(path: Path) -> None:
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return
+    except PermissionError:
+        raise
+    except OSError as exc:
+        raise AgentError("resource_io_error", str(exc) or "Resource could not be read") from exc
+    if stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
+        raise AgentError("path_escape", "Files with multiple hard links are not allowed")
+
+
+def _checked_project_file(root: Path, relative: str | Path) -> Path:
+    target = checked_project_path(root, relative)
+    _reject_multiple_hardlinks(target)
+    return target
+
+
+def _open_checked_file(path: Path, *, max_bytes: int | None = _MAX_RESOURCE_BYTES) -> BinaryIO:
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(path, flags)
+    except FileNotFoundError:
+        raise
+    except PermissionError:
+        raise
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise AgentError("path_escape", "Resource paths must not contain symbolic links") from exc
+        raise AgentError("resource_io_error", str(exc) or "Resource could not be read") from exc
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise AgentError("path_escape", "Resource must be a regular file with exactly one hard link")
+        if max_bytes is not None and info.st_size > max_bytes:
+            raise AgentError("resource_too_large", "Resource exceeds the 16 MiB inline limit")
+        return os.fdopen(descriptor, "rb")
+    except BaseException:
+        try:
+            os.close(descriptor)
+        except OSError:
+            pass
+        raise
+
+
+def _read_bounded(stream: BinaryIO, limit: int) -> bytes:
+    chunks: list[bytes] = []
+    remaining = limit + 1
+    while remaining:
+        chunk = stream.read(remaining)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    data = b"".join(chunks)
+    if len(data) > limit:
+        raise AgentError("resource_too_large", "Resource exceeds the 16 MiB inline limit")
+    return data
+
+
 def _checked_resource_bytes(path: Path) -> bytes:
     try:
-        size = path.stat().st_size
+        with _open_checked_file(path) as stream:
+            return _read_bounded(stream, _MAX_RESOURCE_BYTES)
     except FileNotFoundError as exc:
         raise AgentError("artifact_not_found", "Artifact does not exist") from exc
     except OSError as exc:
         raise AgentError("resource_io_error", str(exc) or "Resource could not be read") from exc
-    if size > _MAX_RESOURCE_BYTES:
-        raise AgentError("resource_too_large", "Resource exceeds the 16 MiB inline limit")
-    return path.read_bytes()
+
+
+def _checked_file_hash(path: Path) -> str:
+    try:
+        with _open_checked_file(path, max_bytes=None) as stream:
+            digest = hashlib.sha256()
+            while chunk := stream.read(64 * 1024):
+                digest.update(chunk)
+            return digest.hexdigest()
+    except FileNotFoundError as exc:
+        raise AgentError("artifact_not_found", "Artifact does not exist") from exc
+    except PermissionError:
+        raise
+    except OSError as exc:
+        raise AgentError("resource_io_error", str(exc) or "Resource could not be read") from exc
 
 
 def _checked_run_id(value: str) -> str:
@@ -254,6 +340,7 @@ def _checked_run_result_path(root: Path, path: Path) -> Path:
             current = current / part
         if _is_reparse_point(current):
             raise AgentError("path_escape", "Run result paths must not contain symbolic links or reparse points")
+    _reject_multiple_hardlinks(target)
     return target
 
 
@@ -265,16 +352,88 @@ def _snapshot_root(project_root: Path, snapshot_id: str) -> Path:
     return snapshot_root
 
 
+class _ResourceBudget:
+    __slots__ = ("output_remaining", "read_remaining")
+
+    def __init__(self) -> None:
+        self.read_remaining = _MAX_RESOURCE_BYTES
+        self.output_remaining = _MAX_RESOURCE_BYTES - 2
+
+    def consume_read(self, size: int) -> None:
+        if size > self.read_remaining:
+            raise AgentError("resource_too_large", "Resource exceeds the 16 MiB inline limit")
+        self.read_remaining -= size
+
+    def consume_output(self, size: int) -> None:
+        if size > self.output_remaining:
+            raise AgentError("resource_too_large", "Resource exceeds the 16 MiB inline limit")
+        self.output_remaining -= size
+
+
+def _read_checked_text(path: Path, *, budget: _ResourceBudget | None = None) -> str:
+    limit = budget.read_remaining if budget is not None else _MAX_RESOURCE_BYTES
+    with _open_checked_file(path, max_bytes=limit) as stream:
+        data = _read_bounded(stream, limit)
+    if budget is not None:
+        budget.consume_read(len(data))
+    return data.decode("utf-8")
+
+
+def _result_record(path: Path, *, budget: _ResourceBudget | None = None) -> Any:
+    try:
+        text = _read_checked_text(path, budget=budget)
+    except FileNotFoundError:
+        raise
+    except PermissionError:
+        raise
+    except UnicodeDecodeError as exc:
+        raise AgentError("invalid_run_record", "Run result is not valid UTF-8") from exc
+    except OSError as exc:
+        raise AgentError("resource_io_error", str(exc) or "Resource could not be read") from exc
+    try:
+        return loads_strict(text)
+    except AgentError as exc:
+        if exc.code == "invalid_json":
+            raise AgentError("invalid_run_record", "Run result is not valid JSON") from exc
+        raise
+
+
 def _read_result(snapshot_root: Path, run_id: str) -> dict[str, Any]:
     identifier = _checked_run_id(run_id)
     target = _checked_run_result_path(snapshot_root, Path(f"{identifier}.json"))
     try:
-        record = loads_strict(target.read_text(encoding="utf-8"))
+        record = _result_record(target)
     except FileNotFoundError as exc:
         raise AgentError("result_not_found", f"Unknown run: {identifier}") from exc
     if not isinstance(record, dict) or record.get("run_id") != identifier:
         raise AgentError("result_mismatch", "Stored run identifier does not match the requested run")
     return record
+
+
+def _bounded_json_resource(value: Any) -> str:
+    text = json.dumps(value, ensure_ascii=False, sort_keys=True)
+    if len(text.encode("utf-8")) > _MAX_RESOURCE_BYTES:
+        raise AgentError("resource_too_large", "Resource exceeds the 16 MiB inline limit")
+    return text
+
+
+def _bounded_result_records(root: Path, *, summaries: bool) -> str:
+    paths = sorted((root / "results").glob("*.json"))
+    if len(paths) > _MAX_RESOURCE_ITEMS:
+        raise AgentError("resource_too_large", "Use the run_list tool to paginate more than 100 runs")
+    budget = _ResourceBudget()
+    parts: list[str] = []
+    for path in paths:
+        target = _checked_run_result_path(root, path)
+        record = _result_record(target, budget=budget)
+        if summaries:
+            value = _result_summary(record) if isinstance(record, dict) else {"error": "invalid_run_record"}
+        else:
+            value = record
+        text = json.dumps(value, ensure_ascii=False, sort_keys=True)
+        budget.consume_output(len(text.encode("utf-8")) + (1 if parts else 0))
+        parts.append(text)
+    return "[" + ",".join(parts) + "]"
 
 
 def _result_summary(record: dict[str, Any]) -> dict[str, Any]:
@@ -514,11 +673,13 @@ def build_server(
         for path in paths[offset : offset + limit]:
             target = _checked_run_result_path(result_root, path)
             try:
-                record = loads_strict(target.read_text(encoding="utf-8"))
-            except UnicodeDecodeError as exc:
-                raise AgentError("invalid_run_record", f"Run result is not valid UTF-8: {path.name}") from exc
-            except OSError as exc:
+                record = _result_record(target)
+            except FileNotFoundError as exc:
                 raise AgentError("invalid_run_record", f"Run result could not be read: {path.name}") from exc
+            except AgentError as exc:
+                if exc.code == "resource_io_error":
+                    raise AgentError("invalid_run_record", f"Run result could not be read: {path.name}") from exc
+                raise
             items.append(_result_summary(record) if isinstance(record, dict) else {"error": "invalid_run_record"})
         total = len(paths)
         return {
@@ -533,16 +694,14 @@ def build_server(
     @audited("artifact_read")
     def artifact_read(working_snapshot_id: str, path: str) -> dict[str, Any]:
         """Return an artifact descriptor and MCP resource URI without inlining file bytes."""
-        from .hashing import hash_file
-
         snapshot_root = _snapshot_root(resolve_project(), working_snapshot_id)
         relative = safe_relative_path(path)
-        target = checked_project_path(snapshot_root, relative)
+        target = _checked_project_file(snapshot_root, relative)
         if not target.is_file():
             raise AgentError("artifact_not_found", f"Unknown artifact: {relative.as_posix()}")
         return {
             "path": relative.as_posix(),
-            "sha256": hash_file(target),
+            "sha256": _checked_file_hash(target),
             "resource": snapshot_resource_uri(f"{working_snapshot_id}/artifact/{quote(relative.as_posix(), safe='')}"),
         }
 
@@ -609,38 +768,23 @@ def build_server(
     def project_data_data(project_root: Path) -> str:
         project = ProjectStore(project_root).load()
         matrix_relative = project.manifest["current_state"].get("matrix", "data/matrix.json")
-        return _checked_resource_bytes(checked_project_path(project_root, matrix_relative)).decode("utf-8")
+        return _checked_resource_bytes(_checked_project_file(project_root, matrix_relative)).decode("utf-8")
 
     def project_runs_data(project_root: Path) -> str:
-        paths = sorted((project_root / "results").glob("*.json"))
-        if len(paths) > _MAX_RESOURCE_ITEMS:
-            raise AgentError("resource_too_large", "Use the run_list tool to paginate more than 100 runs")
-        records = []
-        for path in paths:
-            target = _checked_run_result_path(project_root, path)
-            records.append(loads_strict(target.read_text(encoding="utf-8")))
-        return json.dumps(records, ensure_ascii=False, sort_keys=True)
+        return _bounded_result_records(project_root, summaries=False)
 
     def snapshot_results_data(project_root: Path, snapshot_id: str) -> str:
         snapshot_root = _snapshot_root(project_root, snapshot_id)
-        paths = sorted((snapshot_root / "results").glob("*.json"))
-        if len(paths) > _MAX_RESOURCE_ITEMS:
-            raise AgentError("resource_too_large", "Use the run_list tool to paginate more than 100 runs")
-        records = []
-        for path in paths:
-            target = _checked_run_result_path(snapshot_root, path)
-            record = loads_strict(target.read_text(encoding="utf-8"))
-            records.append(_result_summary(record))
-        return json.dumps(records, ensure_ascii=False, sort_keys=True)
+        return _bounded_result_records(snapshot_root, summaries=True)
 
     def snapshot_result_data(project_root: Path, snapshot_id: str, run_id: str) -> str:
         record = _read_result(_snapshot_root(project_root, snapshot_id), run_id)
-        return json.dumps(record, ensure_ascii=False, sort_keys=True)
+        return _bounded_json_resource(record)
 
     def snapshot_artifact_data(project_root: Path, snapshot_id: str, artifact_path: str) -> bytes:
         snapshot_root = _snapshot_root(project_root, snapshot_id)
         relative = safe_relative_path(unquote(artifact_path))
-        target = checked_project_path(snapshot_root, relative)
+        target = _checked_project_file(snapshot_root, relative)
         try:
             return _checked_resource_bytes(target)
         except FileNotFoundError as exc:

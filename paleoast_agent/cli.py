@@ -14,7 +14,7 @@ from .bridge_client import BridgeClient
 from .catalog import CatalogService
 from .errors import AgentError
 from .job_store import JobStore
-from .jobs import JobManager
+from .jobs import JobManager, _validated_seed
 from .jsoncodec import loads_strict
 from .matrix_codec import decode_matrix
 from .patches import PatchService
@@ -31,6 +31,7 @@ _ARGUMENT_ERROR_CODES = {
     "invalid_project",
     "unsupported_project_version",
     "invalid_parameters",
+    "invalid_seed",
     "invalid_identifier",
     "invalid_workflow",
     "path_escape",
@@ -50,6 +51,7 @@ _ARGUMENT_ERROR_CODES = {
     "invalid_run_id",
     "invalid_manifest",
     "invalid_result",
+    "invalid_job_record",
 }
 
 
@@ -222,7 +224,12 @@ def _wait_for_stored_job(store: JobStore, job_id: str, timeout_s: float | None) 
         if status.get("status") in {"succeeded", "failed", "cancelled"}:
             return status
         if deadline is not None and time.monotonic() >= deadline:
-            raise AgentError("job_wait_timeout", f"Job did not finish within {timeout_s} seconds")
+            raise AgentError(
+                "job_wait_timeout",
+                f"Job did not finish within {timeout_s} seconds",
+                {"job_id": job_id, "timeout_s": timeout_s},
+                retryable=True,
+            )
         time.sleep(0.02)
 
 
@@ -260,12 +267,13 @@ def _dispatch(args: argparse.Namespace) -> Any:
         return CatalogService().describe(args.name)
     if args.command == "analysis" and args.action == "run":
         params = loads_strict(args.params)
+        seed = _validated_seed(args.seed)
         working = _working_snapshot(args.root, args.work)
         if args.timeout is None:
-            record = AnalysisService().run(working, args.analysis, params, args.seed)
+            record = AnalysisService().run(working, args.analysis, params, seed)
             return record.to_dict()
         with JobManager(args.root, recover_interrupted=False) as manager:
-            job_id = manager.submit(args.work, args.analysis, params, args.seed, timeout_s=args.timeout)
+            job_id = manager.submit(args.work, args.analysis, params, seed, timeout_s=args.timeout)
             status = _job_result(manager.wait(job_id))
         return status["record"]
     if args.command == "workflow" and args.action == "run":
@@ -280,11 +288,12 @@ def _dispatch(args: argparse.Namespace) -> Any:
         recipe = loads_strict(recipe_text)
         if not isinstance(recipe, dict) or not isinstance(recipe.get("steps"), list):
             raise AgentError("invalid_workflow", "Workflow recipe must be an object with a list of steps")
+        seed = _validated_seed(args.seed)
         if args.timeout is None:
-            records = AnalysisService().run_workflow(working, recipe["steps"], args.seed)
+            records = AnalysisService().run_workflow(working, recipe["steps"], seed)
             return [record.to_dict() for record in records]
         with JobManager(args.root, recover_interrupted=False) as manager:
-            job_id = manager.submit_workflow(args.work, recipe["steps"], args.seed, timeout_s=args.timeout)
+            job_id = manager.submit_workflow(args.work, recipe["steps"], seed, timeout_s=args.timeout)
             status = _job_result(manager.wait(job_id))
         return status["records"]
     if args.command == "job":
@@ -336,6 +345,18 @@ def _emit_error(error: dict[str, Any]) -> None:
     print(json.dumps(error, ensure_ascii=False, sort_keys=True, allow_nan=False), file=sys.stderr)
 
 
+def _require_existing_project_root(args: argparse.Namespace) -> None:
+    if args.command in {"catalog", "registry"}:
+        return
+    if args.command == "project" and args.action in {"create", "import"}:
+        return
+    if args.command == "repro" and args.action == "export-lock":
+        return
+    root = getattr(args, "root", None)
+    if root is not None and not root.is_dir():
+        raise AgentError("project_not_found", f"Project root does not exist: {root}")
+
+
 def main(argv: list[str] | None = None) -> int:
     try:
         arguments = list(sys.argv[1:] if argv is None else argv)
@@ -343,6 +364,7 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"name": "paleoast-agent", "version": _package_version()}, sort_keys=True))
             return 0
         args = build_parser().parse_args(arguments)
+        _require_existing_project_root(args)
         if args.command in {"catalog", "registry"} or (args.command == "repro" and args.action == "export-lock"):
             result = _dispatch(args)
         else:

@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import math
 import os
+import shutil
 import stat
+import tempfile
 import threading
 import time
 from collections.abc import Iterator
@@ -12,7 +14,7 @@ from typing import Any
 
 from .errors import AgentError
 from .jsoncodec import dumps_canonical, loads_strict
-from .paths import atomic_write_text, checked_output_path, normalized_path_key
+from .paths import atomic_write_bytes, atomic_write_text, checked_output_path, normalized_path_key
 from .snapshots import checked_identifier
 
 _JOBS_DIRECTORY = Path(".paleoast") / "jobs"
@@ -161,6 +163,7 @@ class JobStore:
                 yield
                 return
             with self._lock, _process_lock(self.project_root).hold():
+                self._recover_prune_transactions()
                 yield
 
     def _job_path(self, job_id: str, suffix: str = ".json") -> Path:
@@ -187,7 +190,12 @@ class JobStore:
             raise AgentError("job_not_found", f"Unknown job: {job_id}") from exc
         except UnicodeDecodeError as exc:
             raise AgentError("invalid_job_record", f"Job record is not valid UTF-8: {job_id}") from exc
-        record = loads_strict(text)
+        try:
+            record = loads_strict(text)
+        except AgentError as exc:
+            if exc.code == "invalid_json":
+                raise AgentError("invalid_job_record", f"Job record is not valid JSON: {job_id}") from exc
+            raise
         if not isinstance(record, dict) or record.get("job_id") != job_id:
             raise AgentError("invalid_job_record", f"Stored job identifier does not match: {job_id}")
         self._created_at(record)
@@ -214,17 +222,77 @@ class JobStore:
                 raise
         return records
 
-    def _prune(self) -> None:
+    def _recover_prune_transactions(self) -> None:
+        jobs_root = checked_output_path(self.project_root, _JOBS_DIRECTORY)
+        for prefix in (".prune-", ".pruned-"):
+            for backup_root in jobs_root.glob(f"{prefix}*"):
+                checked_output_path(self.project_root, _JOBS_DIRECTORY / backup_root.name)
+                if not backup_root.is_dir():
+                    raise AgentError("path_escape", "Job retention recovery path must be a directory")
+                if prefix == ".prune-":
+                    try:
+                        for backup in list(backup_root.iterdir()):
+                            if backup.name.endswith(".tmp"):
+                                backup.unlink(missing_ok=True)
+                                continue
+                            destination = checked_output_path(self.project_root, _JOBS_DIRECTORY / backup.name)
+                            if not backup.is_file():
+                                raise AgentError("path_escape", "Job retention backup must be a regular file")
+                            os.replace(backup, destination)
+                    except OSError as exc:
+                        raise AgentError(
+                            "job_store_recovery_required",
+                            "Job retention recovery is incomplete",
+                            {"backup_directory": str(backup_root)},
+                        ) from exc
+                shutil.rmtree(backup_root, ignore_errors=True)
+
+    def _prune(self) -> Path | None:
         records = self._all_records()
         excess = len(records) - self.max_records
         if excess <= 0:
-            return
+            return None
         terminal = [record for record in records if record.get("status") in _TERMINAL_STATES]
         terminal.sort(key=lambda record: (self._created_at(record), record["job_id"]))
-        for record in terminal[:excess]:
-            job_id = record["job_id"]
-            self._job_path(job_id).unlink(missing_ok=True)
-            self._job_path(job_id, ".cancel").unlink(missing_ok=True)
+        victims = terminal[:excess]
+        if not victims:
+            return None
+        jobs_root = checked_output_path(self.project_root, _JOBS_DIRECTORY)
+        backup_root = Path(tempfile.mkdtemp(prefix=".prune-", dir=jobs_root))
+        committed_root = jobs_root / f".pruned-{backup_root.name.removeprefix('.prune-')}"
+        backups: list[tuple[Path, Path]] = []
+        try:
+            for record in victims:
+                job_id = record["job_id"]
+                for suffix in (".json", ".cancel"):
+                    source = self._job_path(job_id, suffix)
+                    if not source.exists():
+                        continue
+                    backup = backup_root / f"{job_id}{suffix}"
+                    atomic_write_bytes(backup, source.read_bytes())
+                    backups.append((source, backup))
+            for source, _ in backups:
+                source.unlink(missing_ok=True)
+            os.replace(backup_root, committed_root)
+        except BaseException as exc:
+            if committed_root.exists():
+                raise
+            recovery_error: OSError | None = None
+            for source, backup in reversed(backups):
+                try:
+                    if not source.exists():
+                        os.replace(backup, source)
+                except OSError as recover_exc:
+                    recovery_error = recover_exc
+            if recovery_error is not None:
+                raise AgentError(
+                    "job_store_recovery_required",
+                    "Job retention rollback is incomplete",
+                    {"backup_directory": str(backup_root)},
+                ) from exc
+            shutil.rmtree(backup_root, ignore_errors=True)
+            raise
+        return committed_root
 
     def create(self, job_id: str, payload: dict[str, Any]) -> None:
         if not isinstance(payload, dict):
@@ -240,15 +308,22 @@ class JobStore:
             record.setdefault("status", "queued")
             record.setdefault("created_at", time.time())
             self._created_at(record)
+            prune_committed = False
             try:
                 atomic_write_text(path, dumps_canonical(record))
-                self._prune()
+                committed_root = self._prune()
+                prune_committed = committed_root is not None
+                if committed_root is not None:
+                    shutil.rmtree(committed_root, ignore_errors=True)
             except BaseException as exc:
-                try:
-                    path.unlink(missing_ok=True)
-                    self._job_path(job_id, ".cancel").unlink(missing_ok=True)
-                except OSError as cleanup_exc:
-                    exc.add_note(f"Failed to roll back job {job_id}: {cleanup_exc}")
+                if not prune_committed:
+                    prune_committed = any(candidate.is_dir() for candidate in path.parent.glob(".pruned-*"))
+                if not prune_committed:
+                    try:
+                        path.unlink(missing_ok=True)
+                        self._job_path(job_id, ".cancel").unlink(missing_ok=True)
+                    except OSError as cleanup_exc:
+                        exc.add_note(f"Failed to roll back job {job_id}: {cleanup_exc}")
                 raise
 
     def update(self, job_id: str, **fields: Any) -> bool:
@@ -336,10 +411,17 @@ class JobStore:
                     continue
                 record["status"] = "failed"
                 record["finished_at"] = time.time()
-                error = record.get("error")
-                error = dict(error) if isinstance(error, dict) else {}
-                error["code"] = "job_interrupted"
-                record["error"] = error
+                previous_error = record.get("error")
+                previous_error = previous_error if isinstance(previous_error, dict) else {}
+                previous_details = previous_error.get("details")
+                previous_traceback = previous_error.get("traceback")
+                record["error"] = {
+                    "code": "job_interrupted",
+                    "message": "Job was interrupted because its owner manager is no longer running",
+                    "details": previous_details if isinstance(previous_details, dict) else {},
+                    "retryable": True,
+                    "traceback": previous_traceback if isinstance(previous_traceback, str) else None,
+                }
                 atomic_write_text(self._job_path(record["job_id"]), dumps_canonical(record))
                 interrupted += 1
             return interrupted

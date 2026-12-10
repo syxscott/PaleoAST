@@ -16,16 +16,19 @@ from typing import Any
 from .analysis import AnalysisService
 from .errors import AgentError
 from .job_store import JobOwnerLock, JobStore
-from .locking import SnapshotLock
+from .locking import ProjectActivityLock, SnapshotLock, _process_is_alive
 from .paths import normalized_path_key
 from .project import ProjectStore
 from .snapshots import checked_identifier
 
 _TERMINAL_STATES = frozenset({"succeeded", "failed", "cancelled"})
 _FINAL_RESULT_DRAIN_S = 0.2
+_SNAPSHOT_HANDOFF_TIMEOUT_S = 30.0
+_SNAPSHOT_LOCK_TIMEOUT_S = 30.0
+_SNAPSHOT_LOCK_RETRY_S = 0.05
 
 
-def _error_payload(exc: Exception) -> dict[str, Any]:
+def _error_payload(exc: BaseException) -> dict[str, Any]:
     to_dict = getattr(exc, "to_dict", None)
     if callable(to_dict):
         return to_dict()
@@ -48,6 +51,14 @@ def _job_error(code: str, message: str, retryable: bool = False) -> dict[str, An
     }
 
 
+def _validated_seed(seed: int | None) -> int | None:
+    if seed is None:
+        return None
+    if isinstance(seed, bool) or not isinstance(seed, int) or not 0 <= seed <= 2**32 - 1:
+        raise AgentError("invalid_seed", "seed must be an integer between 0 and 2**32 - 1")
+    return seed
+
+
 def _analysis_worker(
     project_root: str,
     working_snapshot_id: str,
@@ -57,7 +68,8 @@ def _analysis_worker(
     output: Any,
 ) -> None:
     try:
-        working_root = ProjectStore(Path(project_root)).root / "snapshots" / checked_identifier(working_snapshot_id)
+        snapshot_id = checked_identifier(working_snapshot_id)
+        working_root = ProjectStore(Path(project_root)).root / "snapshots" / snapshot_id
         output.put({"type": "progress", "value": 0.1, "message": "analysis_started"})
         record = AnalysisService().run(working_root, analysis, params, seed, lock_held=True)
         output.put({"type": "progress", "value": 0.8, "message": "analysis_finished"})
@@ -79,12 +91,17 @@ def _workflow_worker(
 ) -> None:
     records: list[dict[str, Any]] = []
     try:
-        working_root = ProjectStore(Path(project_root)).root / "snapshots" / checked_identifier(working_snapshot_id)
+        snapshot_id = checked_identifier(working_snapshot_id)
+        working_root = ProjectStore(Path(project_root)).root / "snapshots" / snapshot_id
 
         def collect_record(record: Any) -> None:
             records.append(record.to_dict())
             output.put(
-                {"type": "progress", "value": len(records) / max(len(steps), 1), "message": "workflow_step_finished"}
+                {
+                    "type": "progress",
+                    "value": len(records) / max(len(steps), 1),
+                    "message": "workflow_step_finished",
+                }
             )
 
         AnalysisService().run_workflow(working_root, steps, seed, on_record=collect_record, lock_held=True)
@@ -109,6 +126,49 @@ def _callable_worker(func: Callable[..., dict[str, Any]], args: tuple[Any, ...],
         output.join_thread()
 
 
+def _wait_for_snapshot_handoff(ready: Any) -> None:
+    parent_pid = os.getppid()
+    deadline = time.monotonic() + _SNAPSHOT_HANDOFF_TIMEOUT_S
+    while not ready.wait(timeout=_SNAPSHOT_LOCK_RETRY_S):
+        if not _process_is_alive(parent_pid) or time.monotonic() >= deadline:
+            return
+
+
+def _acquire_snapshot_lock(lock: SnapshotLock) -> None:
+    deadline = time.monotonic() + _SNAPSHOT_LOCK_TIMEOUT_S
+    while True:
+        try:
+            lock.acquire()
+            return
+        except AgentError as exc:
+            if exc.code != "snapshot_busy" or time.monotonic() >= deadline:
+                raise
+            time.sleep(_SNAPSHOT_LOCK_RETRY_S)
+
+
+def _locked_snapshot_worker(
+    project_root: str,
+    snapshot_id: str,
+    process_target: Callable[..., None],
+    process_args: tuple[Any, ...],
+    ready: Any,
+    output: Any,
+) -> None:
+    try:
+        _wait_for_snapshot_handoff(ready)
+        lock = SnapshotLock(Path(project_root), snapshot_id)
+        _acquire_snapshot_lock(lock)
+    except BaseException as exc:
+        output.put({"status": "failed", "error": _error_payload(exc)})
+        output.close()
+        output.join_thread()
+        return
+    try:
+        process_target(*process_args, output)
+    finally:
+        lock.release()
+
+
 @dataclass
 class _Job:
     job_id: str
@@ -129,6 +189,7 @@ class _Job:
     message: str | None = None
     pending_result: dict[str, Any] | None = None
     snapshot_lock: SnapshotLock | None = None
+    activity_lock: ProjectActivityLock | None = None
     persistence_error: AgentError | None = None
 
 
@@ -174,6 +235,7 @@ class JobManager:
         seed: int | None = None,
         timeout_s: float | None = None,
     ) -> str:
+        seed = self._validated_seed(seed)
         return self._submit(
             _analysis_worker,
             (str(self.project_root), working_snapshot_id, analysis, params, seed),
@@ -188,6 +250,7 @@ class JobManager:
         seed: int | None = None,
         timeout_s: float | None = None,
     ) -> str:
+        seed = self._validated_seed(seed)
         return self._submit(
             _workflow_worker,
             (str(self.project_root), working_snapshot_id, steps, seed),
@@ -218,6 +281,10 @@ class JobManager:
             raise AgentError("invalid_timeout", "timeout_s must be a positive finite number")
         return normalized
 
+    @staticmethod
+    def _validated_seed(seed: int | None) -> int | None:
+        return _validated_seed(seed)
+
     def _submit(
         self,
         process_target: Callable[..., None],
@@ -241,9 +308,30 @@ class JobManager:
                 self._owner_lock.acquire()
             except AgentError as exc:
                 raise AgentError("job_submit_failed", str(exc)) from exc
-            if working_snapshot_id is not None:
-                job.snapshot_lock = SnapshotLock(self.project_root, working_snapshot_id)
-                job.snapshot_lock.acquire()
+            job.activity_lock = ProjectActivityLock(self.project_root)
+            try:
+                job.activity_lock.acquire(exclusive=False)
+                if working_snapshot_id is not None:
+                    job.snapshot_lock = SnapshotLock(self.project_root, working_snapshot_id)
+                    job.snapshot_lock.acquire()
+            except BaseException as exc:
+                if job.snapshot_lock is not None:
+                    try:
+                        job.snapshot_lock.release()
+                    except OSError as release_exc:
+                        exc.add_note(f"Failed to release snapshot lock: {release_exc}")
+                    job.snapshot_lock = None
+                if job.activity_lock is not None:
+                    try:
+                        job.activity_lock.release()
+                    except OSError as release_exc:
+                        exc.add_note(f"Failed to release project activity lock: {release_exc}")
+                    job.activity_lock = None
+                if isinstance(exc, AgentError) and exc.code == "snapshot_busy":
+                    raise
+                if isinstance(exc, Exception):
+                    raise AgentError("job_submit_failed", str(exc)) from exc
+                raise
             record_created = False
             try:
                 self._store.create(
@@ -262,12 +350,12 @@ class JobManager:
                 if snapshot_key is not None:
                     self._active_snapshots.add(snapshot_key)
                 job.future = self._executor.submit(self._run, job, process_target, process_args)
-            except Exception as exc:
+            except BaseException as exc:
                 self._jobs.pop(job_id, None)
                 if record_created:
                     try:
                         self._store.delete(job_id)
-                    except Exception as cleanup_exc:
+                    except BaseException as cleanup_exc:
                         exc.add_note(f"Failed to remove persisted job {job_id}: {cleanup_exc}")
                 if snapshot_key is not None:
                     self._active_snapshots.discard(snapshot_key)
@@ -277,7 +365,15 @@ class JobManager:
                     except OSError as release_exc:
                         exc.add_note(f"Failed to release snapshot lock: {release_exc}")
                     job.snapshot_lock = None
-                raise AgentError("job_submit_failed", str(exc)) from exc
+                if job.activity_lock is not None:
+                    try:
+                        job.activity_lock.release()
+                    except OSError as release_exc:
+                        exc.add_note(f"Failed to release project activity lock: {release_exc}")
+                    job.activity_lock = None
+                if isinstance(exc, Exception):
+                    raise AgentError("job_submit_failed", str(exc)) from exc
+                raise
         return job_id
 
     def _run(self, job: _Job, process_target: Callable[..., None], process_args: tuple[Any, ...]) -> None:
@@ -301,6 +397,17 @@ class JobManager:
                 job.started_monotonic = started_monotonic
                 self._condition.notify_all()
             job.output = self._context.Queue()
+            snapshot_ready = self._context.Event() if job.working_snapshot_id is not None else None
+            if job.working_snapshot_id is not None:
+                wrapped_target = _locked_snapshot_worker
+                process_args = (
+                    str(self.project_root),
+                    job.working_snapshot_id,
+                    process_target,
+                    process_args,
+                    snapshot_ready,
+                )
+                process_target = wrapped_target
             process = self._context.Process(target=process_target, args=(*process_args, job.output))
             with self._lock:
                 job.process = process
@@ -313,6 +420,16 @@ class JobManager:
                 except Exception as exc:
                     outcome = ("failed", _job_error("job_start_failed", str(exc)), None)
                 else:
+                    if snapshot_ready is not None:
+                        if job.snapshot_lock is None or process.pid is None:
+                            raise AgentError("job_start_failed", "Snapshot worker did not receive a handoff lock")
+                        job.snapshot_lock.create_handoff(process.pid)
+                    try:
+                        if snapshot_ready is not None:
+                            snapshot_ready.set()
+                    finally:
+                        if job.snapshot_lock is not None:
+                            job.snapshot_lock.release()
                     outcome = self._supervise(job, process)
         except Exception as exc:
             outcome = ("failed", _error_payload(exc), None)
@@ -457,6 +574,13 @@ class JobManager:
                 snapshot_lock.release()
             except OSError:
                 pass
+        if job.activity_lock is not None:
+            activity_lock = job.activity_lock
+            job.activity_lock = None
+            try:
+                activity_lock.release()
+            except OSError:
+                pass
 
     def _consume_cancel_marker(self, job: _Job) -> None:
         try:
@@ -583,7 +707,12 @@ class JobManager:
                 if deadline is not None:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
-                        raise AgentError("job_wait_timeout", f"Job did not finish within {timeout_s} seconds")
+                        raise AgentError(
+                            "job_wait_timeout",
+                            f"Job did not finish within {timeout_s} seconds",
+                            {"job_id": job_id, "timeout_s": timeout_s},
+                            retryable=True,
+                        )
                     wait_s = remaining if wait_s is None else min(wait_s, remaining)
                 self._condition.wait(wait_s)
 

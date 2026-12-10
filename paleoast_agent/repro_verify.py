@@ -119,12 +119,12 @@ def _validate_manifest(value: Any, *, side: str) -> dict[str, Any]:
         raise _invalid_manifest("Manifest analysis must be a non-empty string", side=side)
     if not isinstance(value["params"], dict):
         raise _invalid_manifest("Manifest params must be an object", side=side)
-    if not isinstance(value["input_hash"], str):
-        raise _invalid_manifest("Manifest input_hash must be a string", side=side)
+    if not isinstance(value["input_hash"], str) or not _SHA256.fullmatch(value["input_hash"]):
+        raise _invalid_manifest("Manifest input_hash must be a SHA-256 hex digest", side=side)
     if not isinstance(value["software"], dict):
         raise _invalid_manifest("Manifest software must be an object", side=side)
-    if not isinstance(value["status"], str):
-        raise _invalid_manifest("Manifest status must be a string", side=side)
+    if not isinstance(value["status"], str) or not value["status"].strip():
+        raise _invalid_manifest("Manifest status must be a non-empty string", side=side)
     _validate_json_value(value, side=side)
     _artifact_map(value, side=side)
     return value

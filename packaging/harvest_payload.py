@@ -2,9 +2,9 @@
 
 The payload is ~2,400 files and its exact composition changes with every
 build, so a hand-written list would ship an installer missing whatever was
-added last. This walks dist/PaleoAST and emits real File elements, grouped
-into components of at most 50 -- WiX's limit per component, and exceeding it
-is an ICE error rather than a warning.
+added last. This walks dist/PaleoAST and emits real File elements, one
+component per file. Each component GUID is derived from the file's relative
+path, so adding or removing other files cannot change it.
 
 Emits a fragment included by packaging/PaleoAST.wxs:
 
@@ -25,8 +25,6 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 PAYLOAD = PROJECT_ROOT / "dist" / "PaleoAST"
 OUT = PROJECT_ROOT / "packaging" / "_payload.wxs"
 
-# WiX refuses a component with more than 50 File elements.
-MAX_FILES_PER_COMPONENT = 50
 # WiX identifiers: ASCII letters, digits, underscore and period, and the first
 # character must be a letter or an underscore. The payload contains names like
 # "attrs-26.1.0.dist-info", whose hyphens are illegal, so every path segment
@@ -66,14 +64,14 @@ def esc(text) -> str:
     return str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
 
 
-def component_guid(name: str) -> str:
-    """A deterministic GUID so the same file keeps the same component.
+def component_guid(rel: str) -> str:
+    """A deterministic GUID derived from the file's payload-relative path.
 
     WiX can auto-generate one, but it does that per *build*, and an auto GUID
     that changes on upgrade makes Windows Installer treat the new component as
     a different one -- which is how a 361 MB reinstall ends up as two copies.
     """
-    digest = hashlib.sha256(name.encode("utf-8")).hexdigest().upper()
+    digest = hashlib.sha256(rel.encode("utf-8")).hexdigest().upper()
     return f"{{{digest[0:8]}-{digest[8:12]}-{digest[12:16]}-{digest[16:20]}-{digest[20:32]}}}"
 
 
@@ -136,30 +134,15 @@ def main() -> int:
     # the exe would put one file in two components, which ICE rejects.
     lines.append('    <ComponentGroup Id="Payload">')
     comp_index = 0
-    for d in [PAYLOAD, *[c for c in dir_ids if c != PAYLOAD]]:
-        here = [p for p in files if p.parent == d]
-        if not here:
-            continue
-        dir_ident = dir_ids[d]
-        for start in range(0, len(here), MAX_FILES_PER_COMPONENT):
-            chunk = here[start : start + MAX_FILES_PER_COMPONENT]
-            comp_index += 1
-            comp_id = f"C{comp_index:04d}"
-            key = chunk[0].relative_to(PAYLOAD).as_posix()
-            lines.append(f'      <Component Id="{comp_id}" Directory="{dir_ident}" Guid="{component_guid(key)}">')
-            for f in chunk:
-                rel = f.relative_to(PAYLOAD).as_posix()
-                # Name is what lands on disk; Source is what gets read. They
-                # differ only when the tree holds a path WiX would normalise,
-                # so keep both explicit.
-                #
-                # A component needs exactly one keypath, and Windows Installer
-                # cannot repair or uninstall a component without one. With 50
-                # files per component, WiX only infers it when a component holds
-                # a single file, so the first of each chunk is marked here.
-                keypath = ' KeyPath="yes"' if f is chunk[0] else ""
-                lines.append(f'        <File Id="{wid(rel)}" Name="{esc(f.name)}" Source="{esc(f)}"{keypath} />')
-            lines.append("      </Component>")
+    for f in files:
+        rel = f.relative_to(PAYLOAD).as_posix()
+        comp_index += 1
+        comp_id = f"C{comp_index:04d}"
+        lines.append(f'      <Component Id="{comp_id}" Directory="{dir_ids[f.parent]}" Guid="{component_guid(rel)}">')
+        # One file per component gives every component a stable keypath. Name
+        # is what lands on disk; Source is what gets read.
+        lines.append(f'        <File Id="{wid(rel)}" Name="{esc(f.name)}" Source="{esc(f)}" KeyPath="yes" />')
+        lines.append("      </Component>")
     lines.append("    </ComponentGroup>")
 
     lines.append("  </Fragment>")

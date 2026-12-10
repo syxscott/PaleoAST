@@ -259,7 +259,7 @@ def test_socket_responses_preserve_per_client_order(app, tmp_path, monkeypatch):
             socket.close()
 
 
-def test_close_waits_for_running_request_and_cancels_queued_request(app, tmp_path, monkeypatch):
+def test_close_is_async_and_cancels_queued_request(app, tmp_path, monkeypatch):
     root, matrix = _patch_project(tmp_path)
     original_preview = PatchService.preview
     entered = threading.Event()
@@ -294,16 +294,22 @@ def test_close_waits_for_running_request_and_cancels_queued_request(app, tmp_pat
             bridge.close()
             elapsed = time.monotonic() - started
 
-            assert elapsed >= 0.25
-            assert finished.is_set()
+            assert elapsed < 0.25
+            assert not finished.is_set()
             assert len(calls) == 1
+            release.set()
+            assert finished.wait(1)
+            assert len(calls) == 1, "queued request started after close"
+            assert not bridge._client_request_queues
         finally:
             release.set()
             release_timer.join()
             socket.close()
 
 
-def test_async_request_keeps_gui_state_and_approval_signal_on_gui_thread(app, tmp_path, monkeypatch):
+def test_async_request_moves_state_hash_off_gui_thread_and_keeps_approval_signal_on_gui_thread(
+    app, tmp_path, monkeypatch
+):
     root, matrix = _patch_project(tmp_path)
     original_preview = PatchService.preview
     gui_thread = threading.get_ident()
@@ -322,6 +328,7 @@ def test_async_request_keeps_gui_state_and_approval_signal_on_gui_thread(app, tm
     bridge = AgentBridgeServer(project_provider)
     bridge.start()
     bridge.bind_project(root)
+    provider_threads.clear()
     bridge.approval_requested.connect(lambda approval_id, preview: signal_threads.append(threading.get_ident()))
     socket = _connect_socket(app, bridge)
     try:
@@ -339,7 +346,7 @@ def test_async_request_keeps_gui_state_and_approval_signal_on_gui_thread(app, tm
         response = _socket_responses(app, socket, 1)[0]
         assert response["ok"] is True
         assert _wait_for(app, lambda: bool(signal_threads))
-        assert provider_threads and set(provider_threads) == {gui_thread}
+        assert provider_threads and all(thread_id != gui_thread for thread_id in provider_threads)
         assert signal_threads == [gui_thread]
     finally:
         socket.close()

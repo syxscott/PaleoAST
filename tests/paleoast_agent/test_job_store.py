@@ -5,6 +5,7 @@ from typing import Any
 
 import pytest
 
+from paleoast_agent import job_store as job_store_module
 from paleoast_agent.errors import AgentError
 from paleoast_agent.job_store import JobStore
 from paleoast_agent.jsoncodec import dumps_canonical
@@ -60,6 +61,63 @@ def test_create_rolls_back_record_when_prune_fails(tmp_path: Path, monkeypatch: 
         store.get("job_001")
     assert missing.value.code == "job_not_found"
     assert store.list()["total"] == 0
+
+
+def test_create_keeps_new_record_when_post_commit_prune_cleanup_is_interrupted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = JobStore(tmp_path, max_records=1)
+    store.create("old", {"status": "succeeded", "created_at": 1.0})
+    jobs_root = tmp_path / ".paleoast" / "jobs"
+    original_rmtree = job_store_module.shutil.rmtree
+    interrupted = False
+
+    def interrupt_committed_cleanup(path: str | Path, *args: Any, **kwargs: Any) -> None:
+        nonlocal interrupted
+        if Path(path).name.startswith(".pruned-") and not interrupted:
+            interrupted = True
+            raise KeyboardInterrupt
+        original_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(job_store_module.shutil, "rmtree", interrupt_committed_cleanup)
+
+    with pytest.raises(KeyboardInterrupt):
+        store.create("new", {"status": "queued", "created_at": 2.0})
+
+    assert (jobs_root / "new.json").is_file()
+    assert not (jobs_root / "old.json").exists()
+    committed = list(jobs_root.glob(".pruned-*"))
+    assert len(committed) == 1
+
+    assert store.get("new")["status"] == "queued"
+    assert not committed[0].exists()
+
+
+def test_create_treats_pruned_rename_as_the_commit_point(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = JobStore(tmp_path, max_records=1)
+    store.create("old", {"status": "succeeded", "created_at": 1.0})
+    jobs_root = tmp_path / ".paleoast" / "jobs"
+    original_replace = job_store_module.os.replace
+    interrupted = False
+
+    def interrupt_after_commit(source: str | Path, destination: str | Path) -> None:
+        nonlocal interrupted
+        original_replace(source, destination)
+        if Path(destination).name.startswith(".pruned-") and not interrupted:
+            interrupted = True
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(job_store_module.os, "replace", interrupt_after_commit)
+
+    with pytest.raises(KeyboardInterrupt):
+        store.create("new", {"status": "queued", "created_at": 2.0})
+
+    assert (jobs_root / "new.json").is_file()
+    assert not (jobs_root / "old.json").exists()
+    committed = list(jobs_root.glob(".pruned-*"))
+    assert len(committed) == 1
+    assert store.get("new")["status"] == "queued"
+    assert not committed[0].exists()
 
 
 def test_store_maps_directory_io_errors_to_agent_error(tmp_path: Path) -> None:
@@ -242,7 +300,13 @@ def test_mark_interrupted_marks_only_active_jobs(tmp_path: Path) -> None:
     assert store.get("queued")["status"] == "failed"
     assert store.get("queued")["error"]["code"] == "job_interrupted"
     assert store.get("running")["status"] == "failed"
-    assert store.get("running")["error"] == {"code": "job_interrupted", "message": "old"}
+    running_error = store.get("running")["error"]
+    assert set(running_error) == {"code", "message", "details", "retryable", "traceback"}
+    assert running_error["code"] == "job_interrupted"
+    assert running_error["message"]
+    assert running_error["details"] == {}
+    assert running_error["retryable"] is True
+    assert running_error["traceback"] is None
     assert store.get("succeeded")["status"] == "succeeded"
     assert store.get("failed")["status"] == "failed"
     assert store.get("cancelled")["status"] == "cancelled"
@@ -291,7 +355,7 @@ def test_get_rejects_invalid_json(tmp_path: Path) -> None:
 
     with pytest.raises(AgentError) as caught:
         JobStore(tmp_path).get("job_001")
-    assert caught.value.code == "invalid_json"
+    assert caught.value.code == "invalid_job_record"
 
 
 def test_get_rejects_mismatched_record_identifier(tmp_path: Path) -> None:

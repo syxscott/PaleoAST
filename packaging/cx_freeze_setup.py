@@ -6,15 +6,28 @@
 # project root it cannot import this project's own packages
 # ("No module named 'visualization.r_export'").
 import os
+import shutil
 import sys
+import tempfile
+from pathlib import Path
 
 from cx_Freeze import Executable, setup
 
-PROJECT_ROOT = "D:\\GIthub\\PaleoAST"
+PROJECT_ROOT = "D:\\GIthub\\PaleoAST\\.worktrees\\paleoast-agent-integration"
 if not os.path.isabs(PROJECT_ROOT):
     PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
+
+VERSION = "1.2.0"
+DIST_INFO_DIR = Path(tempfile.gettempdir()) / "paleoast-msi-dist-info" / ("paleoast-" + VERSION + ".dist-info")
+if DIST_INFO_DIR.exists():
+    shutil.rmtree(DIST_INFO_DIR)
+DIST_INFO_DIR.mkdir(parents=True)
+(DIST_INFO_DIR / "METADATA").write_text(
+    "Metadata-Version: 2.1\nName: paleoast\nVersion: " + VERSION + "\n",
+    encoding="utf-8",
+)
 
 setup(
     name="PaleoAST",
@@ -32,16 +45,23 @@ setup(
                 "controllers",
                 "data",
                 "ecology",
-                "models",
-                "morphometrics",
+                "hpc",
                 "macroevolution",
+                "models",
+                "morpho3d",
+                "morphometrics",
+                "paleoast_agent",
                 "parsers",
                 "phylogenetics",
+                "plugins",
+                "presets",
+                "reporting",
+                "state_machine",
                 "stats",
                 "stratigraphy",
                 "utils",
-                "visualization",
                 "views",
+                "visualization",
             ],
             "includes": [
                 "PyQt6",
@@ -61,6 +81,7 @@ setup(
                 ("data", "data"),
                 ("config/i18n", "config/i18n"),
                 ("logo.png", "."),
+                (str(DIST_INFO_DIR), DIST_INFO_DIR.name),
             ],
             # Same reasoning as the PyInstaller spec: none of these is imported
             # by the project, and the first build carried 680 MB of them.
@@ -101,6 +122,14 @@ setup(
             icon=os.path.join(PROJECT_ROOT, "logo.png"),
             shortcut_name="PaleoAST",
             shortcut_dir="DesktopFolder",
+        ),
+        Executable(
+            script=os.path.join(PROJECT_ROOT, "packaging", "agent_entry.py"),
+            target_name="paleoast-agent.exe",
+        ),
+        Executable(
+            script=os.path.join(PROJECT_ROOT, "packaging", "mcp_entry.py"),
+            target_name="paleoast-agent-mcp.exe",
         ),
     ],
 )

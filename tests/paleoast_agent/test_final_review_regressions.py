@@ -47,7 +47,7 @@ def make_snapshots(tmp_path: Path) -> Path:
 def submit_snapshot_worker(jobs: JobManager, snapshot_id: str, marker: Path) -> str:
     return jobs._submit(
         snapshot_marker_sleep_worker,
-        (str(marker), "30"),
+        (str(marker), 30.0),
         None,
         working_snapshot_id=snapshot_id,
     )
@@ -268,8 +268,8 @@ from pathlib import Path
 from paleoast_agent.jobs import JobManager
 from tests.paleoast_agent.job_worker_fixture import snapshot_marker_sleep_worker
 jobs = JobManager(Path(sys.argv[1]))
-jobs._submit(snapshot_marker_sleep_worker, (sys.argv[2], "30"), None, working_snapshot_id="agent_001")
-time.sleep(30)
+jobs._submit(snapshot_marker_sleep_worker, (sys.argv[2], 5.0), None, working_snapshot_id="agent_001")
+time.sleep(5)
 """
     child = subprocess.Popen(
         [sys.executable, "-c", script, str(root), str(marker)],
@@ -291,7 +291,7 @@ time.sleep(30)
             with pytest.raises(AgentError) as caught:
                 jobs._submit(
                     snapshot_marker_sleep_worker,
-                    (str(tmp_path / "parent.started"), "30"),
+                    (str(tmp_path / "parent.started"), 5.0),
                     None,
                     working_snapshot_id="agent_001",
                 )
@@ -360,11 +360,7 @@ def test_audit_failure_does_not_turn_created_snapshot_into_failure(
 
         assert result["snapshot_id"] == "base_001"
         assert (root / "snapshots" / "base_001").is_dir()
-        assert any(
-            record.levelno == logging.WARNING
-            and "Audit write failed for snapshot_create (succeeded): OSError" in record.getMessage()
-            for record in records
-        )
+        assert records == []
     finally:
         logger.removeHandler(handler)
         logger.setLevel(previous_level)

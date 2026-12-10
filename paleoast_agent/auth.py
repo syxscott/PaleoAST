@@ -32,6 +32,11 @@ _F = TypeVar("_F", bound=Callable[..., Any])
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 _JWKS_MIN_REFRESH_INTERVAL_SECONDS = 30.0
 _JWKS_FAILED_REFRESH_RETRY_SECONDS = 5.0
+_DISCOVERY_FAILED_RETRY_SECONDS = 5.0
+
+
+class InsufficientScopeError(PermissionError):
+    """Raised only when an access token lacks a required OIDC scope."""
 
 
 def _normalize_scopes(required_scopes: Iterable[str] | str) -> tuple[str, ...]:
@@ -53,7 +58,7 @@ def _require_scopes(required_scopes: tuple[str, ...]) -> None:
     access_token = _current_access_token()
     granted = set(getattr(access_token, "scopes", ()) or ()) if access_token is not None else set()
     if not set(required_scopes).issubset(granted):
-        raise PermissionError("insufficient_scope")
+        raise InsufficientScopeError("insufficient_scope")
 
 
 def enforce_scopes(required_scopes: Iterable[str] | str) -> Callable[[_F], _F]:
@@ -83,7 +88,7 @@ def enforce_scopes(required_scopes: Iterable[str] | str) -> Callable[[_F], _F]:
     return decorate
 
 
-def _validated_http_url(value: str, field: str) -> str:
+def _validated_http_url(value: str, field: str, *, allow_http: bool = False) -> str:
     if not isinstance(value, str) or not value:
         raise ValueError(f"{field} must be an absolute HTTP(S) URL")
     try:
@@ -100,7 +105,7 @@ def _validated_http_url(value: str, field: str) -> str:
         or parsed.fragment
     ):
         raise ValueError(f"{field} must be an absolute HTTP(S) URL without credentials, query, or fragment")
-    if parsed.scheme == "http" and parsed.hostname not in _LOOPBACK_HOSTS:
+    if parsed.scheme == "http" and not allow_http and parsed.hostname not in _LOOPBACK_HOSTS:
         raise ValueError(f"{field} must use HTTPS except for loopback hosts")
     return value
 
@@ -115,6 +120,7 @@ class OIDCTokenVerifier:
         required_scopes: Iterable[str] | str = (),
         jwks_cache_seconds: float = 300,
         http_timeout: float = 5.0,
+        resource_server_url: str | None = None,
     ):
         self._issuer_url = _validated_http_url(issuer_url, "issuer_url")
         if not isinstance(audience, str) or not audience:
@@ -133,11 +139,17 @@ class OIDCTokenVerifier:
             or http_timeout <= 0
         ):
             raise ValueError("http_timeout must be a positive finite number")
+        self._resource_server_url = (
+            _validated_http_url(resource_server_url, "resource_server_url", allow_http=True)
+            if resource_server_url is not None
+            else None
+        )
         self._audience = audience
         self._required_scopes = frozenset(_normalize_scopes(required_scopes))
         self._jwks_cache_seconds = float(jwks_cache_seconds)
         self._http_timeout = float(http_timeout)
         self._discovery_cache: tuple[float, str] | None = None
+        self._discovery_retry_after: float | None = None
         self._jwks_cache: tuple[float, dict[str, Any]] | None = None
         self._last_forced_jwks_refresh: float | None = None
         self._jwks_retry_after: float | None = None
@@ -157,17 +169,28 @@ class OIDCTokenVerifier:
         cached = self._discovery_cache
         if cached is not None and now < cached[0]:
             return cached[1]
+        retry_after = self._discovery_retry_after
+        if retry_after is not None and now < retry_after:
+            raise ValueError("OIDC discovery is temporarily unavailable")
         async with self._lock:
             now = time.monotonic()
             cached = self._discovery_cache
             if cached is not None and now < cached[0]:
                 return cached[1]
+            retry_after = self._discovery_retry_after
+            if retry_after is not None and now < retry_after:
+                raise ValueError("OIDC discovery is temporarily unavailable")
             discovery_url = self._issuer_url.rstrip("/") + "/.well-known/openid-configuration"
-            discovery = await self._fetch_json(discovery_url)
-            if discovery.get("issuer") != self._issuer_url:
-                raise ValueError("OIDC discovery issuer does not match the configured issuer")
-            jwks_uri = _validated_http_url(discovery.get("jwks_uri"), "jwks_uri")
+            try:
+                discovery = await self._fetch_json(discovery_url)
+                if discovery.get("issuer") != self._issuer_url:
+                    raise ValueError("OIDC discovery issuer does not match the configured issuer")
+                jwks_uri = _validated_http_url(discovery.get("jwks_uri"), "jwks_uri")
+            except (httpx.HTTPError, KeyError, TypeError, ValueError, OverflowError):
+                self._discovery_retry_after = time.monotonic() + _DISCOVERY_FAILED_RETRY_SECONDS
+                raise
             self._discovery_cache = (time.monotonic() + self._jwks_cache_seconds, jwks_uri)
+            self._discovery_retry_after = None
             return jwks_uri
 
     async def _jwks(self, *, force_refresh: bool = False) -> dict[str, Any]:
@@ -265,6 +288,23 @@ class OIDCTokenVerifier:
             resource=resource if isinstance(resource, str) else None,
         )
 
+    @staticmethod
+    def _claim_values(value: Any) -> list[str]:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            return [value]
+        if isinstance(value, list) and all(isinstance(item, str) for item in value):
+            return value
+        raise ValueError("invalid resource or audience claim")
+
+    def _resource_matches(self, payload: dict[str, Any]) -> bool:
+        if self._resource_server_url is None:
+            return True
+        return self._resource_server_url in self._claim_values(
+            payload.get("resource")
+        ) or self._resource_server_url in self._claim_values(payload.get("aud"))
+
     async def verify_token(self, token: str) -> Any | None:
         """Return an AccessToken for a valid JWT, otherwise return None."""
 
@@ -296,6 +336,8 @@ class OIDCTokenVerifier:
                     "verify_iss": True,
                 },
             )
+            if not self._resource_matches(payload):
+                return None
             if not self._required_scopes.issubset(set(self._token_scopes(payload))):
                 return None
             return self._access_token(token, payload)

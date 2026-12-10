@@ -517,14 +517,14 @@ def test_run_list_reports_result_read_oserror_as_structured_error(
 ) -> None:
     write_run(project_root)
     result_path = project_root / "results" / "run_001.json"
-    original = Path.read_text
+    original = mcp_adapter._read_checked_text
 
-    def fail_result_read(path: Path, *args: Any, **kwargs: Any) -> str:
+    def fail_result_read(path: Path, *, budget: Any = None) -> str:
         if path == result_path:
             raise OSError("simulated read failure")
-        return original(path, *args, **kwargs)
+        return original(path, budget=budget)
 
-    monkeypatch.setattr(Path, "read_text", fail_result_read)
+    monkeypatch.setattr(mcp_adapter, "_read_checked_text", fail_result_read)
 
     payload = call_tool(server, "run_list")
 

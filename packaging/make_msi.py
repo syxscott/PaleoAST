@@ -17,9 +17,8 @@ Details that are not obvious and were each a real failure here:
   * light resolves relative Source paths against the process working
     directory, not against the .wxs location, so a relative path that reads
     correctly in the source file still fails to resolve.
-  * ICE validation does not run by default for the errors that matter here
-    (duplicate files across components, missing keypaths). ``--validate``
-    turns on the full set.
+  * ICE validation uses light's default set. ``--validate`` is retained
+    for CI compatibility and must never suppress those checks.
 
 Usage:
     python packaging/make_msi.py [--validate]
@@ -81,10 +80,9 @@ def main() -> int:
     parser.add_argument(
         "--validate",
         action="store_true",
-        help="run the full ICE validation set (slow, catches keypath and "
-        "duplicate-file errors that the default link does not)",
+        help="validate with light's default ICE checks without suppressing them",
     )
-    args = parser.parse_args()
+    parser.parse_args()
 
     if not (PAYLOAD / "PaleoAST.exe").is_file():
         raise SystemExit(
@@ -138,8 +136,6 @@ def main() -> int:
         "-out",
         MSI,
     ]
-    if args.validate:
-        link.append("-sice:ALL")
     link += [OBJ / "PaleoAST.wixobj", OBJ / "_payload.wixobj"]
     run(link)
 

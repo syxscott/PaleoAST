@@ -6,13 +6,14 @@ import json
 import secrets
 import threading
 import uuid
+import weakref
 from collections import deque
 from collections.abc import Callable
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, wait
 from pathlib import Path
 from typing import Any
 
-from PyQt6.QtCore import QObject, QTimer, pyqtSignal
+from PyQt6.QtCore import QObject, Qt, QTimer, pyqtSignal
 from PyQt6.QtNetwork import QHostAddress, QTcpServer, QTcpSocket
 
 from models.data_matrix import DataMatrix
@@ -34,11 +35,79 @@ _ALLOWED_METHODS = {
 }
 
 
+class _DaemonExecutor:
+    """Single-worker executor whose thread never blocks interpreter shutdown."""
+
+    def __init__(self, *, max_workers: int, thread_name_prefix: str) -> None:
+        if max_workers != 1:
+            raise ValueError("_DaemonExecutor supports exactly one worker")
+        self._condition = threading.Condition()
+        self._pending: deque[tuple[Future, Callable[..., Any], tuple[Any, ...], dict[str, Any]]] = deque()
+        self._shutdown_requested = False
+        self._thread = threading.Thread(
+            target=self._worker,
+            name=f"{thread_name_prefix}-0",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def submit(self, work: Callable[..., Any], *args: Any, **kwargs: Any) -> Future:
+        future: Future = Future()
+        with self._condition:
+            if self._shutdown_requested:
+                raise RuntimeError("cannot schedule new futures after shutdown")
+            self._pending.append((future, work, args, kwargs))
+            self._condition.notify()
+        return future
+
+    def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
+        with self._condition:
+            self._shutdown_requested = True
+            if cancel_futures:
+                while self._pending:
+                    future, _work, _args, _kwargs = self._pending.popleft()
+                    future.cancel()
+            self._condition.notify_all()
+        if wait:
+            self._thread.join()
+
+    def _worker(self) -> None:
+        while True:
+            with self._condition:
+                while not self._pending and not self._shutdown_requested:
+                    self._condition.wait()
+                if not self._pending:
+                    return
+                future, work, args, kwargs = self._pending.popleft()
+            if not future.set_running_or_notify_cancel():
+                continue
+            try:
+                result = work(*args, **kwargs)
+            except BaseException as exc:
+                future.set_exception(exc)
+            else:
+                future.set_result(result)
+
+
+class _BridgeSignalRelay(QObject):
+    """Parentless signal relay used by workers and deferred GUI callbacks.
+
+    The Bridge owns this object, but it deliberately has no QObject parent. A
+    worker can therefore finish after the Bridge's C++ object is deleted: the
+    relay stays alive, while Qt automatically removes its connections to the
+    deleted Bridge.
+    """
+
+    request_completed = pyqtSignal(object, object, int)
+    approval_work_finished = pyqtSignal(str, object, int)
+    approval_requested = pyqtSignal(str, dict)
+    worker_approval_requested = pyqtSignal(str, dict, int)
+    async_task_finished = pyqtSignal(object, object, object, int)
+
+
 class AgentBridgeServer(QObject):
     approval_requested = pyqtSignal(str, dict)
     project_updated = pyqtSignal(object, dict)
-    _request_completed = pyqtSignal(object, object)
-    _approval_work_finished = pyqtSignal(str, object)
 
     def __init__(
         self,
@@ -47,15 +116,24 @@ class AgentBridgeServer(QObject):
     ) -> None:
         super().__init__(parent)
         self._project_provider = project_provider
+        self._signal_relay = _BridgeSignalRelay()
+        self._signal_relay.request_completed.connect(self._on_request_completed, Qt.ConnectionType.QueuedConnection)
+        self._signal_relay.approval_work_finished.connect(
+            self._on_approval_work_finished, Qt.ConnectionType.QueuedConnection
+        )
+        self._signal_relay.approval_requested.connect(self.approval_requested)
+        self._signal_relay.worker_approval_requested.connect(
+            self._relay_approval_requested, Qt.ConnectionType.QueuedConnection
+        )
+        self._approval_signal_connected = True
+        self._signal_relay.async_task_finished.connect(self._on_async_task_finished, Qt.ConnectionType.QueuedConnection)
         self._server = QTcpServer(self)
         self._server.newConnection.connect(self._on_new_connection)
-        self._request_completed.connect(self._on_request_completed)
-        self._approval_work_finished.connect(self._on_approval_work_finished)
         self._clients: dict[QTcpSocket, bytearray] = {}
         self._client_request_queues: dict[QTcpSocket, deque[bytes]] = {}
         self._client_busy: set[QTcpSocket] = set()
         self._client_futures: dict[Future, QTcpSocket] = {}
-        self._executor: ThreadPoolExecutor | None = None
+        self._executor: _DaemonExecutor | None = None
         self._project_root: Path | None = None
         self._gui_state_hash: str | None = None
         self._gui_state_revision = 0
@@ -63,8 +141,14 @@ class AgentBridgeServer(QObject):
         self._approvals: dict[str, dict[str, Any]] = {}
         self._approval_callbacks: dict[str, Callable[[str, dict[str, Any]], None]] = {}
         self._approval_futures: dict[str, Future] = {}
+        self._async_futures: set[Future] = set()
+        self._shutdown_executor: _DaemonExecutor | None = None
+        self._shutdown_futures: list[Future] = []
+        self._executor_shutdown = False
+        self._export_lock = threading.Lock()
         self._lock = threading.RLock()
         self._closed = False
+        self._generation = 0
         self.token = secrets.token_urlsafe(32)
         self.port = 0
 
@@ -75,15 +159,52 @@ class AgentBridgeServer(QObject):
             if not self._server.listen(QHostAddress.SpecialAddress.LocalHost, 0):
                 raise AgentError("bridge_listen_failed", "GUI Bridge could not listen on loopback")
             if self._executor is None:
-                self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="paleoast-agent-bridge")
+                self._executor = _DaemonExecutor(max_workers=1, thread_name_prefix="paleoast-agent-bridge")
+            if not self._approval_signal_connected:
+                self._signal_relay.approval_requested.connect(self.approval_requested)
+                self._approval_signal_connected = True
+            if self._closed:
+                self._fail_in_progress_approvals()
             self._closed = False
             self.port = self._server.serverPort()
             return self._connection_info()
 
+    def _is_current_generation(self, generation: int) -> bool:
+        with self._lock:
+            return not self._closed and generation == self._generation
+
+    def _fail_in_progress_approvals(self) -> None:
+        for approval in self._approvals.values():
+            if approval["status"] == "in_progress":
+                approval["status"] = "failed"
+                approval["error"] = AgentError(
+                    "bridge_closed",
+                    "GUI Bridge closed before the approval completed",
+                    {"retryable": True},
+                ).to_dict()
+
     def bind_project(self, project_root: Path, *, expected_gui_state_hash: str | None = None) -> None:
+        self._bind_project(project_root, expected_gui_state_hash=expected_gui_state_hash)
+
+    def _bind_project(
+        self,
+        project_root: Path,
+        *,
+        expected_gui_state_hash: str | None = None,
+        generation: int | None = None,
+    ) -> bool:
+        with self._lock:
+            if generation is not None and generation != self._generation:
+                return False
+            if self._closed:
+                raise AgentError("bridge_closed", "GUI Bridge is closed")
         root = Path(project_root).resolve()
         ProjectStore(root).load()
         with self._lock:
+            if generation is not None and generation != self._generation:
+                return False
+            if self._closed:
+                raise AgentError("bridge_closed", "GUI Bridge is closed")
             if any(approval["status"] == "in_progress" for approval in self._approvals.values()):
                 raise AgentError("approval_in_progress", "Cannot rebind the project while an approval is being applied")
             current_gui_state_hash = self._current_gui_state_hash()
@@ -119,6 +240,7 @@ class AgentBridgeServer(QObject):
                 self._gui_state_revision += 1
             self._gui_state_hash = current_gui_state_hash
             self._exported_gui_state_hash = current_gui_state_hash
+        return True
 
     @staticmethod
     def _gui_state_digest(matrix: DataMatrix | None, results: dict[str, Any]) -> str | None:
@@ -133,6 +255,9 @@ class AgentBridgeServer(QObject):
 
     def _sync_gui_state(self, *, update_export_baseline: bool = False) -> str | None:
         current_hash = self._current_gui_state_hash()
+        return self._record_gui_state_hash(current_hash, update_export_baseline=update_export_baseline)
+
+    def _record_gui_state_hash(self, current_hash: str | None, *, update_export_baseline: bool = False) -> str | None:
         if current_hash != self._gui_state_hash:
             self._gui_state_hash = current_hash
             self._gui_state_revision += 1
@@ -272,6 +397,7 @@ class AgentBridgeServer(QObject):
             if executor is None:
                 self._write_response(client, self._failure(AgentError("bridge_closed", "GUI Bridge is closed")), False)
                 return
+            generation = self._generation
             self._client_busy.add(client)
             try:
                 future = executor.submit(self._execute_prepared_request, prepared)
@@ -280,10 +406,17 @@ class AgentBridgeServer(QObject):
                 self._write_response(client, self._failure(AgentError("bridge_closed", "GUI Bridge is closed")), False)
                 return
             self._client_futures[future] = client
-            future.add_done_callback(lambda done, socket=client: self._request_completed.emit(socket, done))
+            relay = self._signal_relay
+            future.add_done_callback(
+                lambda done, socket=client, relay=relay, generation=generation: relay.request_completed.emit(
+                    socket, done, generation
+                )
+            )
             return
 
-    def _on_request_completed(self, client: QTcpSocket, future: Future) -> None:
+    def _on_request_completed(self, client: QTcpSocket, future: Future, generation: int | None = None) -> None:
+        if generation is not None and not self._is_current_generation(generation):
+            return
         self._client_futures.pop(future, None)
         self._client_busy.discard(client)
         if self._closed or client not in self._clients:
@@ -297,7 +430,30 @@ class AgentBridgeServer(QObject):
         self._write_response(client, response, error_code == "invalid_request")
         self._start_next_request(client)
         if approval is not None:
-            QTimer.singleShot(0, lambda payload=approval: self.approval_requested.emit(*payload))
+            self._queue_approval_notification(approval, generation)
+
+    def _queue_approval_notification(self, approval: tuple[str, dict[str, Any]], generation: int | None = None) -> None:
+        if generation is None:
+            generation = self._generation
+        if not self._is_current_generation(generation):
+            return
+        relay = self._signal_relay
+        bridge_ref = weakref.ref(self)
+
+        def deliver() -> None:
+            bridge = bridge_ref()
+            if bridge is not None and bridge._is_current_generation(generation):
+                relay.approval_requested.emit(*approval)
+
+        QTimer.singleShot(0, deliver)
+
+    def _relay_approval_requested(
+        self, approval_id: str, preview: dict[str, Any], generation: int | None = None
+    ) -> None:
+        if generation is None:
+            generation = self._generation
+        if self._is_current_generation(generation):
+            self.approval_requested.emit(approval_id, preview)
 
     def _write_response(self, client: QTcpSocket, response: dict[str, Any], close_after_response: bool) -> None:
         if self._closed or client not in self._clients:
@@ -326,10 +482,10 @@ class AgentBridgeServer(QObject):
         response, close_after_response, prepared = self._prepare_line(line)
         if prepared is None:
             return response, close_after_response
-        with self._lock:
-            response, approval = self._execute_prepared_request(prepared)
+        generation = self._generation
+        response, approval = self._execute_prepared_request(prepared)
         if approval is not None:
-            QTimer.singleShot(0, lambda: self.approval_requested.emit(*approval))
+            self._queue_approval_notification(approval, generation)
         error_code = response.get("error", {}).get("code")
         return response, close_after_response or error_code == "invalid_request"
 
@@ -374,7 +530,6 @@ class AgentBridgeServer(QObject):
                 )
             audit_method = method if method in _ALLOWED_METHODS else "unknown_method"
             try:
-                self._sync_gui_state()
                 self._validate_method_params(method, params)
             except Exception as exc:
                 return self._audited_failure(audit_method, exc, actor=actor), False, None
@@ -405,6 +560,7 @@ class AgentBridgeServer(QObject):
         actor = prepared["actor"]
         project_root = prepared["project_root"]
         try:
+            self._refresh_prepared_gui_state(prepared)
             result, approval = self._dispatch_prepared(prepared)
         except Exception as exc:
             error = self._error_dict(exc)
@@ -429,15 +585,113 @@ class AgentBridgeServer(QObject):
             response["audit_error"] = audit_error
         return response, approval
 
+    def _refresh_prepared_gui_state(self, prepared: dict[str, Any]) -> None:
+        """Refresh the expensive GUI-state digest in the worker, not the GUI thread."""
+        current_hash = self._current_gui_state_hash()
+        with self._lock:
+            if self._closed:
+                raise AgentError("bridge_closed", "GUI Bridge is closed")
+            self._record_gui_state_hash(current_hash)
+            prepared["gui_state_hash"] = self._gui_state_hash
+            prepared["gui_state_revision"] = self._gui_state_revision
+            prepared["exported_gui_state_hash"] = self._exported_gui_state_hash
+
     def _handle_request(self, request: Any, *, actor: str = "agent") -> dict[str, Any]:
         response, _, prepared = self._prepare_request(request, actor=actor)
         if prepared is None:
             return response
-        with self._lock:
-            response, approval = self._execute_prepared_request(prepared)
+        generation = self._generation
+        response, approval = self._execute_prepared_request(prepared)
         if approval is not None:
-            QTimer.singleShot(0, lambda: self.approval_requested.emit(*approval))
+            self._queue_approval_notification(approval, generation)
         return response
+
+    def _handle_request_worker(self, request: Any, *, actor: str) -> dict[str, Any]:
+        generation = self._generation
+        response, _, prepared = self._prepare_request(request, actor=actor)
+        if prepared is None:
+            return response
+        response, approval = self._execute_prepared_request(prepared)
+        if approval is not None and self._is_current_generation(generation):
+            self._signal_relay.worker_approval_requested.emit(*approval, generation)
+        return response
+
+    def handle_request_async(
+        self,
+        request: Any,
+        on_success: Callable[[dict[str, Any]], None],
+        on_error: Callable[[Exception], None],
+        *,
+        actor: str = "agent",
+    ) -> Future:
+        """Run a Bridge request in the worker and deliver callbacks on the GUI thread."""
+        return self._submit_async(
+            lambda: self._handle_request_worker(request, actor=actor),
+            on_success,
+            on_error,
+        )
+
+    def export_project_async(
+        self,
+        project_root: Path,
+        on_success: Callable[[dict[str, Any]], None],
+        on_error: Callable[[Exception], None],
+    ) -> Future:
+        """Export in the Bridge worker and deliver callbacks on the GUI thread."""
+        with self._lock:
+            generation = self._generation
+            return self._submit_async(
+                lambda: self._export_project_with_generation(Path(project_root), generation=generation),
+                on_success,
+                on_error,
+            )
+
+    def _submit_async(
+        self,
+        work: Callable[[], Any],
+        on_success: Callable[[Any], None],
+        on_error: Callable[[Exception], None],
+    ) -> Future:
+        if not callable(on_success) or not callable(on_error):
+            raise AgentError("invalid_parameters", "Async callbacks must be callable")
+        relay = self._signal_relay
+        lock = self._lock
+        futures = self._async_futures
+        with lock:
+            if self._closed or self._executor is None:
+                raise AgentError("bridge_closed", "GUI Bridge is closed")
+            generation = self._generation
+            try:
+                future = self._executor.submit(work)
+            except RuntimeError as exc:
+                raise AgentError("bridge_closed", "GUI Bridge is closed") from exc
+            futures.add(future)
+
+        def finished(done: Future) -> None:
+            with lock:
+                futures.discard(done)
+            relay.async_task_finished.emit(done, on_success, on_error, generation)
+
+        future.add_done_callback(finished)
+        return future
+
+    def _on_async_task_finished(
+        self,
+        future: Future,
+        on_success: Callable[[Any], None],
+        on_error: Callable[[Exception], None],
+        generation: int | None = None,
+    ) -> None:
+        if generation is not None and not self._is_current_generation(generation):
+            return
+        if self._closed:
+            return
+        try:
+            result = future.result()
+        except Exception as exc:
+            on_error(exc)
+        else:
+            on_success(result)
 
     def _validate_method_params(self, method: str, params: dict[str, Any]) -> None:
         if method not in _ALLOWED_METHODS:
@@ -510,15 +764,34 @@ class AgentBridgeServer(QObject):
         return ProjectStore(project_root)
 
     def export_project(self, project_root: Path) -> dict[str, Any]:
+        result = self._export_project_with_generation(Path(project_root), generation=None)
+        assert result is not None
+        return result
+
+    def _export_project_with_generation(self, root: Path, *, generation: int | None) -> dict[str, Any] | None:
         with self._lock:
-            if not self._server.isListening():
+            if generation is not None and generation != self._generation:
+                return None
+            if self._closed or not self._server.isListening():
                 raise AgentError("bridge_not_listening", "GUI Bridge is not listening")
             if any(approval["status"] == "in_progress" for approval in self._approvals.values()):
                 raise AgentError("approval_in_progress", "Cannot export a project while an approval is being applied")
-            return self._export_project(Path(project_root))
+        with self._export_lock:
+            with self._lock:
+                if generation is not None and generation != self._generation:
+                    return None
+                if self._closed or not self._server.isListening():
+                    raise AgentError("bridge_not_listening", "GUI Bridge is not listening")
+                if any(approval["status"] == "in_progress" for approval in self._approvals.values()):
+                    raise AgentError(
+                        "approval_in_progress", "Cannot export a project while an approval is being applied"
+                    )
+            return self._export_project(root, generation=generation)
 
-    def _export_project(self, root: Path) -> dict[str, Any]:
+    def _export_project(self, root: Path, *, generation: int | None = None) -> dict[str, Any] | None:
         matrix, initial_results = self._project_provider()
+        if generation is not None and not self._is_current_generation(generation):
+            return None
         if matrix is None:
             raise AgentError("no_data", "Load data before exporting an Agent project")
         gui_state_hash = self._gui_state_digest(matrix, initial_results)
@@ -526,18 +799,33 @@ class AgentBridgeServer(QObject):
         root_existed = root.exists()
         store.create(name=root.name, matrix=matrix, initial_results=initial_results)
         try:
+            if generation is not None and not self._is_current_generation(generation):
+                store._cleanup_failed_create(
+                    root_existed,
+                    ("data", "workflows", "results", "figures", "manifests", "snapshots", "patches", ".paleoast"),
+                )
+                return None
             SnapshotService(store).create("before_agent_001")
             AuditLog(root).record("project_export", "gui", "succeeded", {"project_root": str(root)})
             project_hash = store.hash()
-            self.bind_project(root, expected_gui_state_hash=gui_state_hash)
+            if generation is None:
+                self.bind_project(root, expected_gui_state_hash=gui_state_hash)
+            elif not self._bind_project(root, expected_gui_state_hash=gui_state_hash, generation=generation):
+                store._cleanup_failed_create(
+                    root_existed,
+                    ("data", "workflows", "results", "figures", "manifests", "snapshots", "patches", ".paleoast"),
+                )
+                return None
         except BaseException:
             store._cleanup_failed_create(
                 root_existed,
                 ("data", "workflows", "results", "figures", "manifests", "snapshots", "patches", ".paleoast"),
             )
             raise
-        self._gui_state_hash = gui_state_hash
-        self._exported_gui_state_hash = gui_state_hash
+        with self._lock:
+            if generation is None or generation == self._generation:
+                self._gui_state_hash = gui_state_hash
+                self._exported_gui_state_hash = gui_state_hash
         return {"project_root": str(root), "snapshot_id": "before_agent_001", "hash": project_hash}
 
     def _ensure_prepared_current(self, prepared: dict[str, Any]) -> None:
@@ -661,6 +949,7 @@ class AgentBridgeServer(QObject):
         """Complete an approval synchronously for compatibility with non-GUI callers."""
         if not isinstance(approval_id, str) or type(approved) is not bool:
             raise AgentError("invalid_parameters", "Approval completion requires an ID and a boolean decision")
+        generation = self._generation
         prepared, immediate = self._begin_approval_completion(approval_id, approved)
         if immediate is not None:
             self._raise_if_stale_approval(immediate)
@@ -670,7 +959,7 @@ class AgentBridgeServer(QObject):
             outcome = self._execute_approval_work(approval_id, prepared, approved)
         except Exception as exc:
             outcome = self._approval_work_failure(approval_id, prepared, exc)
-        result = self._finish_approval_work(approval_id, outcome)
+        result = self._finish_approval_work(approval_id, outcome, generation)
         self._raise_if_stale_approval(result)
         return result
 
@@ -689,6 +978,7 @@ class AgentBridgeServer(QObject):
         with self._lock:
             if self._closed or self._executor is None:
                 raise AgentError("bridge_closed", "GUI Bridge is closed")
+            generation = self._generation
             prepared, immediate = self._begin_approval_completion(approval_id, approved)
             if immediate is None:
                 assert prepared is not None
@@ -699,6 +989,7 @@ class AgentBridgeServer(QObject):
                         approval_id,
                         prepared,
                         approved,
+                        generation,
                     )
                 except Exception as exc:
                     self._approval_callbacks.pop(approval_id, None)
@@ -707,8 +998,20 @@ class AgentBridgeServer(QObject):
                         current["status"] = "pending"
                     raise AgentError("approval_submit_failed", str(exc)) from exc
                 self._approval_futures[approval_id] = future
-        if immediate is not None:
+        if immediate is not None and self._is_current_generation(generation):
             callback(approval_id, immediate)
+
+    @staticmethod
+    def _is_retryable_bridge_closure(approval: dict[str, Any]) -> bool:
+        error = approval.get("error")
+        details = error.get("details") if isinstance(error, dict) else None
+        return (
+            approval.get("status") == "failed"
+            and isinstance(error, dict)
+            and error.get("code") == "bridge_closed"
+            and isinstance(details, dict)
+            and details.get("retryable") is True
+        )
 
     def _begin_approval_completion(
         self, approval_id: str, approved: bool
@@ -719,25 +1022,43 @@ class AgentBridgeServer(QObject):
                 raise AgentError("approval_not_found", "Unknown approval")
             if approval["status"] == "in_progress":
                 raise AgentError("approval_in_progress", "Approval is already being completed")
+            retryable = self._is_retryable_bridge_closure(approval)
             project_root = Path(approval["project_root"])
             if self._project_root != project_root:
                 error = self._stale_approval_error(approval)
-                if approval["status"] == "pending":
+                if approval["status"] == "pending" or retryable:
                     approval["status"] = "rejected"
                     approval["error"] = error.to_dict()
                 return None, copy.deepcopy(approval)
             self._sync_gui_state()
             if approval["status"] != "pending":
-                return None, copy.deepcopy(approval)
+                if not retryable:
+                    return None, copy.deepcopy(approval)
+                if approval.get("gui_state_hash") != self._gui_state_hash:
+                    approval["status"] = "rejected"
+                    approval["error"] = self._stale_approval_error(approval, "gui_data_changed").to_dict()
+                    return None, copy.deepcopy(approval)
+                approval["status"] = "in_progress"
+                approval.pop("error", None)
+                return copy.deepcopy(approval), None
             approval["status"] = "in_progress"
             return copy.deepcopy(approval), None
 
-    def _run_approval_work(self, approval_id: str, prepared: dict[str, Any], approved: bool) -> None:
+    def _run_approval_work(
+        self,
+        approval_id: str,
+        prepared: dict[str, Any],
+        approved: bool,
+        generation: int | None = None,
+    ) -> None:
+        if generation is None:
+            generation = self._generation
         try:
             outcome = self._execute_approval_work(approval_id, prepared, approved)
         except Exception as exc:
             outcome = self._approval_work_failure(approval_id, prepared, exc)
-        self._approval_work_finished.emit(approval_id, outcome)
+        if self._is_current_generation(generation):
+            self._signal_relay.approval_work_finished.emit(approval_id, outcome, generation)
 
     def _execute_approval_work(self, approval_id: str, prepared: dict[str, Any], approved: bool) -> dict[str, Any]:
         approval = copy.deepcopy(prepared)
@@ -851,11 +1172,13 @@ class AgentBridgeServer(QObject):
         )
         return {"approval": approval}
 
-    def _finish_approval_work(self, approval_id: str, outcome: dict[str, Any]) -> dict[str, Any]:
+    def _finish_approval_work(
+        self, approval_id: str, outcome: dict[str, Any], generation: int | None = None
+    ) -> dict[str, Any]:
         callback: Callable[[str, dict[str, Any]], None] | None = None
         notification: tuple[Any, dict[str, Any]] | None = None
         with self._lock:
-            if self._closed:
+            if self._closed or (generation is not None and generation != self._generation):
                 return copy.deepcopy(outcome["approval"])
             current = self._approvals.get(approval_id)
             if current is None:
@@ -895,10 +1218,14 @@ class AgentBridgeServer(QObject):
             callback(approval_id, result)
         return result
 
-    def _on_approval_work_finished(self, approval_id: str, outcome: dict[str, Any]) -> None:
+    def _on_approval_work_finished(
+        self, approval_id: str, outcome: dict[str, Any], generation: int | None = None
+    ) -> None:
+        if generation is not None and not self._is_current_generation(generation):
+            return
         if self._closed:
             return
-        self._finish_approval_work(approval_id, outcome)
+        self._finish_approval_work(approval_id, outcome, generation)
 
     @staticmethod
     def _raise_if_stale_approval(result: dict[str, Any]) -> None:
@@ -906,32 +1233,58 @@ class AgentBridgeServer(QObject):
         if result.get("status") == "rejected" and isinstance(error, dict) and error.get("code") == "stale_approval":
             raise AgentError("stale_approval", str(error.get("message", "Approval is stale")), error.get("details"))
 
-    def close(self) -> None:
+    def close(self, timeout_ms: int = 0) -> bool:
+        if timeout_ms < 0:
+            raise ValueError("timeout_ms must be non-negative")
         with self._lock:
-            if self._closed:
-                return
-            self._closed = True
-            clients = list(self._clients)
-            futures = list(self._client_futures)
-            approval_futures = list(self._approval_futures.values())
-            self._clients.clear()
-            self._client_request_queues.clear()
-            self._client_busy.clear()
-            self._client_futures.clear()
-            self._approval_callbacks.clear()
-            self._approval_futures.clear()
-            for client in clients:
-                client.abort()
-            self._server.close()
-            self.port = 0
-            if self._project_root is not None:
-                self._remove_connection_file(self._project_root)
-            executor = self._executor
-            self._executor = None
-        for future in [*futures, *approval_futures]:
+            if not self._closed:
+                self._closed = True
+                self._generation += 1
+                self._fail_in_progress_approvals()
+                if self._approval_signal_connected:
+                    try:
+                        self._signal_relay.approval_requested.disconnect(self.approval_requested)
+                    except (RuntimeError, TypeError):
+                        pass
+                    self._approval_signal_connected = False
+                clients = list(self._clients)
+                futures = [*self._client_futures, *self._approval_futures.values(), *self._async_futures]
+                self._clients.clear()
+                self._client_request_queues.clear()
+                self._client_busy.clear()
+                self._client_futures.clear()
+                self._approval_callbacks.clear()
+                self._approval_futures.clear()
+                self._async_futures.clear()
+                for client in clients:
+                    client.abort()
+                self._server.close()
+                self.port = 0
+                if self._project_root is not None:
+                    self._remove_connection_file(self._project_root)
+                self._shutdown_executor = self._executor
+                self._shutdown_futures = futures
+                self._executor = None
+                self._executor_shutdown = False
+            executor = self._shutdown_executor
+            futures = list(self._shutdown_futures)
+
+        for future in futures:
             future.cancel()
-        if executor is not None:
-            executor.shutdown(wait=True, cancel_futures=True)
+        if executor is None:
+            return True
+        if not self._executor_shutdown:
+            executor.shutdown(wait=False, cancel_futures=True)
+            self._executor_shutdown = True
+        pending = [future for future in futures if not future.done()]
+        if pending and timeout_ms > 0:
+            _, pending = wait(pending, timeout=timeout_ms / 1000.0)
+        if not pending:
+            with self._lock:
+                self._shutdown_executor = None
+                self._shutdown_futures = []
+                self._executor_shutdown = False
+        return not pending
 
     def _remove_connection_file(self, project_root: Path) -> None:
         config_path = project_root / "agent-bridge.json"

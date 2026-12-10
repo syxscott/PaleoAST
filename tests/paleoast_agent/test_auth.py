@@ -53,14 +53,17 @@ def _install_oidc_http(
     monkeypatch: pytest.MonkeyPatch,
     jwks: dict[str, Any] | Callable[[], Any],
     *,
-    discovery: dict[str, Any] | None = None,
+    discovery: dict[str, Any] | Callable[[], Any] | None = None,
 ) -> list[str]:
     requests: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         requests.append(str(request.url))
         if request.url.path == "/.well-known/openid-configuration":
-            payload = discovery or {"issuer": ISSUER, "jwks_uri": ISSUER + "/jwks"}
+            payload = discovery() if callable(discovery) else discovery
+            if isinstance(payload, httpx.Response):
+                return payload
+            payload = payload or {"issuer": ISSUER, "jwks_uri": ISSUER + "/jwks"}
             return httpx.Response(200, json=payload)
         if request.url.path == "/jwks":
             payload = jwks() if callable(jwks) else jwks
@@ -274,6 +277,82 @@ def test_oidc_verifier_negative_caches_cold_jwks_failures(
     clock[0] = 6.0
     assert asyncio.run(verifier.verify_token(token)) is not None
     assert jwks_calls == 2
+
+
+@pytest.mark.parametrize(
+    "resource",
+    ["http://paleoast.example/mcp", "http://192.0.2.10:8765/mcp", "http://[2001:db8::1]:8765/mcp"],
+)
+def test_oidc_verifier_allows_http_resource_identifiers(resource: str) -> None:
+    verifier = auth.OIDCTokenVerifier(ISSUER, AUDIENCE, resource_server_url=resource)
+
+    assert verifier._resource_server_url == resource
+
+
+@pytest.mark.parametrize(
+    "resource",
+    [
+        "not-a-url",
+        "ftp://paleoast.example/mcp",
+        "http://user:password@paleoast.example/mcp",
+        "http://paleoast.example/mcp?query=1",
+        "http://paleoast.example/mcp#fragment",
+        "http://paleoast.example:invalid/mcp",
+    ],
+)
+def test_oidc_verifier_rejects_invalid_resource_identifiers(resource: str) -> None:
+    with pytest.raises(ValueError, match="resource_server_url"):
+        auth.OIDCTokenVerifier(ISSUER, AUDIENCE, resource_server_url=resource)
+
+
+def test_oidc_verifier_binds_tokens_to_resource_server_url(
+    monkeypatch: pytest.MonkeyPatch, signing_key: rsa.RSAPrivateKey
+) -> None:
+    _install_oidc_http(monkeypatch, {"keys": [_jwk(signing_key, "key-1")]})
+    resource_a = "https://resource-a.example/mcp"
+    resource_b = "https://resource-b.example/mcp"
+    verifier_a = auth.OIDCTokenVerifier(ISSUER, AUDIENCE, resource_server_url=resource_a)
+    verifier_b = auth.OIDCTokenVerifier(ISSUER, AUDIENCE, resource_server_url=resource_b)
+    token_a = _token(signing_key, _payload(resource=resource_a))
+
+    assert asyncio.run(verifier_a.verify_token(token_a)) is not None
+    assert asyncio.run(verifier_b.verify_token(token_a)) is None
+
+
+@pytest.mark.parametrize("resource", [None, []])
+def test_oidc_verifier_rejects_missing_resource_when_bound(
+    monkeypatch: pytest.MonkeyPatch, signing_key: rsa.RSAPrivateKey, resource: Any
+) -> None:
+    _install_oidc_http(monkeypatch, {"keys": [_jwk(signing_key, "key-1")]})
+    verifier = auth.OIDCTokenVerifier(ISSUER, AUDIENCE, resource_server_url="https://resource-a.example/mcp")
+
+    assert asyncio.run(verifier.verify_token(_token(signing_key, _payload(resource=resource)))) is None
+
+
+def test_oidc_verifier_negative_caches_discovery_failures_and_recovers(
+    monkeypatch: pytest.MonkeyPatch, signing_key: rsa.RSAPrivateKey
+) -> None:
+    clock = [0.0]
+    monkeypatch.setattr(auth.time, "monotonic", lambda: clock[0])
+    discovery_calls = [0]
+
+    def discovery() -> Any:
+        discovery_calls[0] += 1
+        if discovery_calls[0] == 1:
+            return httpx.Response(503)
+        return {"issuer": ISSUER, "jwks_uri": ISSUER + "/jwks"}
+
+    _install_oidc_http(monkeypatch, {"keys": [_jwk(signing_key, "key-1")]}, discovery=discovery)
+    verifier = auth.OIDCTokenVerifier(ISSUER, AUDIENCE)
+    token = _token(signing_key, _payload())
+
+    assert asyncio.run(verifier.verify_token(token)) is None
+    assert asyncio.run(verifier.verify_token(token)) is None
+    assert discovery_calls[0] == 1
+
+    clock[0] = 6.0
+    assert asyncio.run(verifier.verify_token(token)) is not None
+    assert discovery_calls[0] == 2
 
 
 @pytest.mark.parametrize("exp", [float("nan"), float("inf"), float("-inf")])

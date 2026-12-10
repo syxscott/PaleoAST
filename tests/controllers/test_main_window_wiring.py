@@ -12,7 +12,7 @@ session brief.
 from __future__ import annotations
 
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import ANY, MagicMock
 
 import numpy as np
 import pytest
@@ -1217,7 +1217,7 @@ def test_agent_export_requires_explicit_egress_confirmation(main_window, monkeyp
     from PyQt6.QtWidgets import QFileDialog, QMessageBox
 
     bridge = MagicMock()
-    bridge.export_project.return_value = {"project_root": str(tmp_path)}
+    bridge.export_project_async.return_value = {"project_root": str(tmp_path)}
     main_window._agent_bridge = bridge
     monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *args, **kwargs: str(tmp_path))
     question = MagicMock(return_value=QMessageBox.StandardButton.No)
@@ -1226,13 +1226,15 @@ def test_agent_export_requires_explicit_egress_confirmation(main_window, monkeyp
 
     main_window._export_agent_project()
 
+    bridge.export_project_async.assert_not_called()
     bridge.export_project.assert_not_called()
     assert question.call_args.args[4] == QMessageBox.StandardButton.No
 
     question.return_value = QMessageBox.StandardButton.Yes
     main_window._export_agent_project()
 
-    bridge.export_project.assert_called_once_with(Path(tmp_path))
+    bridge.export_project_async.assert_called_once_with(Path(tmp_path), ANY, ANY)
+    bridge.export_project.assert_not_called()
 
 
 @pytest.mark.parametrize("method_name", ["_preview_agent_patch", "_rollback_agent_patch"])
@@ -1256,6 +1258,7 @@ def test_agent_patch_selection_rejects_file_outside_bound_project(main_window, m
 
     getattr(main_window, method_name)()
 
+    bridge.handle_request_async.assert_not_called()
     bridge._handle_request.assert_not_called()
     critical.assert_called_once()
 
@@ -1278,20 +1281,23 @@ def test_agent_patch_selection_requests_bound_patch(main_window, monkeypatch, tm
     bridge = MagicMock()
     bridge._project_root = project_root
     bridge.token = "token"
-    bridge._handle_request.return_value = {"ok": True, "result": {"approval_id": "approval-1"}}
+    bridge.handle_request_async.return_value = {"ok": True, "result": {"approval_id": "approval-1"}}
     main_window._agent_bridge = bridge
     monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *args, **kwargs: (str(patch_path), ""))
 
     getattr(main_window, method_name)()
 
-    bridge._handle_request.assert_called_once_with(
+    bridge.handle_request_async.assert_called_once_with(
         {
             "token": "token",
             "method": request_method,
             "params": {"patch_id": "agent_001"},
         },
+        ANY,
+        ANY,
         actor="gui",
     )
+    bridge._handle_request.assert_not_called()
 
 
 def _install_fake_agent_dialog(monkeypatch, *, click_apply):

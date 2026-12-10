@@ -28,6 +28,7 @@ version: 1.1.0
 import logging
 import os
 import sys
+import threading
 from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -1540,6 +1541,7 @@ class MainWindow(QMainWindow):
 
         # Initialize state manager
         self._state = get_state_manager()
+        self._initialize_agent_metadata_tracking()
 
         # UI state management - register data-dependent elements
         self._data_actions = []
@@ -1548,6 +1550,7 @@ class MainWindow(QMainWindow):
         # Subscribe to EventBus for data-driven updates
         self._event_bus = get_event_bus()
         self._event_bus.data_changed.connect(self._on_data_changed)
+        self._event_bus.metadata_changed.connect(self._on_agent_metadata_changed)
         self._event_bus.undo_stack_changed.connect(self._on_undo_stack_changed)
 
         # Create widgets
@@ -2262,8 +2265,88 @@ class MainWindow(QMainWindow):
         self._update_ui_state()
         return True
 
+    def _initialize_agent_metadata_tracking(self) -> None:
+        if "_agent_metadata_lock" not in self.__dict__:
+            self._agent_metadata_lock = threading.Lock()
+            self._agent_metadata_overrides: dict[str, dict[int, dict[str, Any]]] = {"row": {}, "column": {}}
+            self._agent_metadata_managers: dict[str, Any] = {
+                "row": self._state.row_metadata,
+                "column": self._state.column_metadata,
+            }
+            self._agent_metadata_restore_pending = False
+
+    def _sync_agent_metadata_tracking(self) -> None:
+        self._initialize_agent_metadata_tracking()
+        managers = {"row": self._state.row_metadata, "column": self._state.column_metadata}
+        with self._agent_metadata_lock:
+            managers_changed = False
+            for scope, manager in managers.items():
+                if manager is not self._agent_metadata_managers[scope]:
+                    self._agent_metadata_managers[scope] = manager
+                    if manager is None:
+                        continue
+                    managers_changed = True
+                    if self._agent_metadata_restore_pending:
+                        explicit = self._agent_metadata_overrides[scope]
+                        self._agent_metadata_overrides[scope] = {
+                            index: {key: value for key, value in values.items() if key in explicit.get(index, {})}
+                            for index, values in manager.to_dict().items()
+                            if index in explicit
+                        }
+                    else:
+                        self._agent_metadata_overrides[scope].clear()
+            if managers_changed:
+                self._agent_metadata_restore_pending = False
+
+    def _on_agent_metadata_changed(self, scope: str, index: int, metadata: dict[str, Any]) -> None:
+        if scope not in ("row", "column") or not isinstance(metadata, dict):
+            return
+        manager = self._state.row_metadata if scope == "row" else self._state.column_metadata
+        self._initialize_agent_metadata_tracking()
+        with self._agent_metadata_lock:
+            self._agent_metadata_managers[scope] = manager
+            self._agent_metadata_overrides[scope].setdefault(index, {}).update(metadata)
+
     def _agent_project_provider(self) -> tuple[Any, dict[str, Any]]:
-        return self._state.data_matrix, self._state.snapshot_cache()
+        """Snapshot the matrix and apply only explicit GUI metadata edits."""
+        from models.data_matrix import DataMatrix
+
+        self._sync_agent_metadata_tracking()
+        with self._state.read_lock():
+            matrix = self._state.data_matrix
+            results = self._state.snapshot_cache()
+            if matrix is None:
+                return None, results
+
+            export_matrix = matrix.copy()
+            with self._agent_metadata_lock:
+                row_overrides = {index: dict(values) for index, values in self._agent_metadata_overrides["row"].items()}
+                column_overrides = {
+                    index: dict(values) for index, values in self._agent_metadata_overrides["column"].items()
+                }
+
+            if row_overrides:
+                specimen_metadata = export_matrix.specimen_metadata
+                for index, values in row_overrides.items():
+                    if 0 <= index < len(specimen_metadata):
+                        specimen_metadata[index].update(values)
+                export_matrix.specimen_metadata = specimen_metadata
+
+            if column_overrides:
+                columns = [export_matrix.get_column_metadata(index) for index in range(export_matrix.n_variables)]
+                for index, values in column_overrides.items():
+                    if 0 <= index < len(columns):
+                        columns[index].update(values)
+                export_matrix = DataMatrix(
+                    data=export_matrix.data,
+                    row_labels=list(export_matrix.row_labels),
+                    col_labels=list(export_matrix.col_labels),
+                    name=export_matrix.name,
+                    metadata=export_matrix.metadata,
+                    specimen_metadata=export_matrix.specimen_metadata,
+                    column_metadata=columns,
+                )
+            return export_matrix, results
 
     def _validated_agent_patch_path(self, selected_path: str) -> Path:
         from paleoast_agent.errors import AgentError
@@ -2305,22 +2388,29 @@ class MainWindow(QMainWindow):
             return
         try:
             patch_path = self._validated_agent_patch_path(selected)
-            response = bridge._handle_request(
-                {
-                    "token": bridge.token,
-                    "method": method,
-                    "params": {"patch_id": patch_path.stem},
-                },
-                actor="gui",
-            )
-            if not response.get("ok"):
+            request = {
+                "token": bridge.token,
+                "method": method,
+                "params": {"patch_id": patch_path.stem},
+            }
+
+            def on_completed(response: dict[str, Any]) -> None:
+                if response.get("ok"):
+                    return
                 error = response.get("error", {})
                 if isinstance(error, dict):
-                    raise AgentError(
+                    failure = AgentError(
                         str(error.get("code", "bridge_error")),
                         str(error.get("message") or "Agent request failed."),
                     )
-                raise AgentError("bridge_error", str(error or "Agent request failed."))
+                else:
+                    failure = AgentError("bridge_error", str(error or "Agent request failed."))
+                self._report_agent_error("Agent patch request failed", failure)
+
+            def on_failed(exc: Exception) -> None:
+                self._report_agent_error("Agent patch request failed", exc)
+
+            bridge.handle_request_async(request, on_completed, on_failed, actor="gui")
         except Exception as exc:
             self._report_agent_error("Agent patch request failed", exc)
 
@@ -2350,9 +2440,15 @@ class MainWindow(QMainWindow):
         )
         if confirmed != QMessageBox.StandardButton.Yes:
             return
-        try:
-            bridge.export_project(Path(root))
+
+        def on_exported(_result: dict[str, Any]) -> None:
             QMessageBox.information(self, _("Agent Project Exported"), str(root))
+
+        def on_export_failed(exc: Exception) -> None:
+            self._report_agent_error("Agent project export failed", exc)
+
+        try:
+            bridge.export_project_async(Path(root), on_exported, on_export_failed)
         except Exception as exc:
             self._report_agent_error("Agent project export failed", exc)
 
@@ -2654,11 +2750,15 @@ class MainWindow(QMainWindow):
 
     def _on_data_changed(self, matrix) -> None:
         """Handle data_changed event from EventBus."""
+        self._sync_agent_metadata_tracking()
         self._update_ui_state()
         self._update_data_display()
 
     def _on_undo_stack_changed(self) -> None:
         """Handle undo_stack_changed event from EventBus."""
+        self._initialize_agent_metadata_tracking()
+        with self._agent_metadata_lock:
+            self._agent_metadata_restore_pending = True
         self._update_ui_state()
 
     def _update_data_display(self) -> None:

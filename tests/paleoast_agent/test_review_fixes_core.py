@@ -16,7 +16,7 @@ import paleoast_agent.paths as paths_module
 import paleoast_agent.snapshots as snapshots_module
 from models.data_matrix import DataMatrix
 from paleoast_agent.errors import AgentError
-from paleoast_agent.hashing import hash_file, hash_tree
+from paleoast_agent.hashing import hash_file, hash_tree, is_hash_excluded
 from paleoast_agent.jsoncodec import dumps_canonical, to_jsonable
 from paleoast_agent.locking import SnapshotLock
 from paleoast_agent.matrix_codec import encode_matrix
@@ -39,6 +39,70 @@ def make_patch_project(tmp_path: Path) -> Path:
     work = snapshots.create_working_copy("base_001", "agent_001")
     (work / "results" / "run_001.json").write_text('{"status":"succeeded"}', encoding="utf-8")
     PatchService.create(root, "base_001", "agent_001", "agent_001")
+    return root
+
+
+def legacy_hash_tree(root: Path) -> str:
+    entries: list[tuple[str, str]] = []
+    for path in sorted(root.rglob("*")):
+        relative = path.relative_to(root)
+        if is_hash_excluded(relative, HASH_EXCLUDES) or not path.is_file():
+            continue
+        entries.append((relative.as_posix(), hash_file(path)))
+    return hashlib.sha256(dumps_canonical(entries).encode("utf-8")).hexdigest()
+
+
+def symlink_or_skip(link: Path, target: str, *, target_is_directory: bool = False) -> None:
+    try:
+        link.symlink_to(target, target_is_directory=target_is_directory)
+    except OSError:
+        pytest.skip("symlink creation is not permitted on this host")
+
+
+def make_legacy_patch_project(tmp_path: Path) -> Path:
+    root = make_project(tmp_path)
+    target = root / "data" / "target.txt"
+    target.write_text("target", encoding="utf-8")
+    symlink_or_skip(root / "data" / "link.txt", "target.txt")
+    snapshots = SnapshotService(ProjectStore(root))
+    snapshots.create("base_001")
+    base = root / "snapshots" / "base_001"
+    base_hash = legacy_hash_tree(base)
+    assert base_hash != snapshots.hash("base_001")
+    work = snapshots.create_working_copy("base_001", "agent_001")
+    result = work / "results" / "run_001.json"
+    result.write_text('{"status":"succeeded"}', encoding="utf-8")
+    patch = {
+        "format": "paleoast_patch_v1",
+        "patch_id": "agent_001",
+        "base_snapshot_id": "base_001",
+        "working_snapshot_id": "agent_001",
+        "base_hash": base_hash,
+        "input_hash": hash_file(work / "data" / "matrix.json"),
+        "changes": [{"op": "add", "path": "results/run_001.json", "sha256": hash_file(result)}],
+    }
+    ProjectStore.write_json(root / "patches" / "agent_001.json", patch)
+    return root
+
+
+def make_legacy_applied_project(tmp_path: Path) -> Path:
+    root = make_legacy_patch_project(tmp_path)
+    snapshots = SnapshotService(ProjectStore(root))
+    backup_id = "legacy_backup"
+    snapshots.create(backup_id)
+    shutil.copy2(root / "snapshots" / "agent_001" / "results" / "run_001.json", root / "results" / "run_001.json")
+    project = ProjectStore(root).load()
+    project.manifest["revision"] = 2
+    project.manifest["history"].append({"patch_id": "agent_001", "approval_id": "approval_001", "status": "applied"})
+    ProjectStore(root).save(project)
+    journal = {
+        "patch_id": "agent_001",
+        "approval_id": "approval_001",
+        "backup_snapshot": backup_id,
+        "backup_hash": legacy_hash_tree(root / "snapshots" / backup_id),
+        "status": "applied",
+    }
+    write_journal(root, journal)
     return root
 
 
@@ -84,7 +148,7 @@ def test_snapshot_retains_nested_directory_named_like_runtime_exclude(tmp_path):
     ) == "keep"
 
 
-def test_rollback_restores_nested_directory_named_like_runtime_exclude(tmp_path):
+def test_rollback_rejects_nested_directory_changed_after_apply(tmp_path):
     root = make_project(tmp_path)
     live = root / "results" / "snapshots" / "keep.json"
     live.parent.mkdir(parents=True)
@@ -98,9 +162,11 @@ def test_rollback_restores_nested_directory_named_like_runtime_exclude(tmp_path)
     PatchService.apply(root, "agent_001", "approval_001")
     live.write_text("tampered", encoding="utf-8")
 
-    PatchService.rollback(root, "agent_001", "approval_002")
+    with pytest.raises(AgentError) as caught:
+        PatchService.rollback(root, "agent_001", "approval_002")
 
-    assert live.read_text(encoding="utf-8") == "before"
+    assert caught.value.code == "baseline_conflict"
+    assert live.read_text(encoding="utf-8") == "tampered"
 
 
 def test_append_no_follow_rejects_hardlink_without_writing(tmp_path):
@@ -477,6 +543,73 @@ def test_apply_journal_records_backup_snapshot_hash(tmp_path):
     assert journal["backup_hash"] == backup_hash
 
 
+def test_new_patch_and_journal_record_hash_version(tmp_path):
+    root = make_patch_project(tmp_path)
+    patch = json.loads((root / "patches" / "agent_001.json").read_text(encoding="utf-8"))
+    assert patch["hash_version"] == 2
+
+    PatchService.apply(root, "agent_001", "approval_001")
+
+    journal = read_journal(root)
+    assert journal["hash_version"] == 2
+    assert journal["post_apply_hash"] == ProjectStore(root).hash()
+
+
+def test_legacy_patch_without_hash_version_validates_applies_and_rolls_back(tmp_path):
+    root = make_legacy_patch_project(tmp_path)
+    patch = json.loads((root / "patches" / "agent_001.json").read_text(encoding="utf-8"))
+    assert "hash_version" not in patch
+
+    assert PatchService.validate(root, "agent_001")["valid"] is True
+    assert PatchService.apply(root, "agent_001", "approval_001")["status"] == "applied"
+    journal = read_journal(root)
+    assert journal["hash_version"] == 2
+    assert journal["post_apply_hash"] == ProjectStore(root).hash()
+    assert PatchService.rollback(root, "agent_001", "approval_002")["status"] == "rolled_back"
+    assert not (root / "results" / "run_001.json").exists()
+
+
+def test_legacy_journal_without_hash_version_rebuilds_legacy_post_apply_hash(tmp_path):
+    root = make_legacy_applied_project(tmp_path)
+    journal = read_journal(root)
+    assert "hash_version" not in journal
+    assert "post_apply_hash" not in journal
+
+    result = PatchService.rollback(root, "agent_001", "approval_002")
+
+    assert result["status"] == "rolled_back"
+    assert not (root / "results" / "run_001.json").exists()
+
+
+def test_rollback_without_expected_hash_allows_legacy_journal_without_backup_hash(tmp_path):
+    root = make_legacy_applied_project(tmp_path)
+    journal = read_journal(root)
+    del journal["backup_hash"]
+    write_journal(root, journal)
+
+    result = PatchService.rollback(root, "agent_001", "approval_002")
+
+    assert result["status"] == "rolled_back"
+    assert not (root / "results" / "run_001.json").exists()
+
+
+def test_rollback_rejects_tampered_backup_using_recorded_hash(tmp_path):
+    root = make_patch_project(tmp_path)
+    PatchService.apply(root, "agent_001", "approval_001")
+    journal = read_journal(root)
+    backup_file = root / "snapshots" / journal["backup_snapshot"] / "project.json"
+    backup_file.write_bytes(backup_file.read_bytes() + b"\n")
+
+    with pytest.raises(AgentError) as caught:
+        PatchService.rollback(root, "agent_001", "approval_002")
+
+    assert caught.value.code == "stale_approval"
+    assert caught.value.details["expected_hash"] == journal["backup_hash"]
+    assert ProjectStore(root).load().manifest["revision"] == 2
+    assert read_journal(root)["status"] == "applied"
+    assert (root / "results" / "run_001.json").is_file()
+
+
 def test_rollback_with_expected_backup_hash_succeeds(tmp_path):
     root = make_patch_project(tmp_path)
     PatchService.apply(root, "agent_001", "approval_001")
@@ -530,9 +663,24 @@ def test_rollback_without_expected_hash_remains_compatible_with_legacy_journal(t
     root = make_patch_project(tmp_path)
     PatchService.apply(root, "agent_001", "approval_001")
     journal = read_journal(root)
-    del journal["backup_hash"]
+    del journal["post_apply_hash"]
     write_journal(root, journal)
 
     result = PatchService.rollback(root, "agent_001", "approval_002")
 
     assert result["status"] == "rolled_back"
+
+
+def test_rollback_rejects_changed_content_with_legacy_journal(tmp_path):
+    root = make_patch_project(tmp_path)
+    PatchService.apply(root, "agent_001", "approval_001")
+    journal = read_journal(root)
+    del journal["post_apply_hash"]
+    write_journal(root, journal)
+    (root / "results" / "run_001.json").write_text('{"status":"edited"}', encoding="utf-8")
+
+    with pytest.raises(AgentError) as caught:
+        PatchService.rollback(root, "agent_001", "approval_002")
+
+    assert caught.value.code == "baseline_conflict"
+    assert (root / "results" / "run_001.json").read_text(encoding="utf-8") == '{"status":"edited"}'

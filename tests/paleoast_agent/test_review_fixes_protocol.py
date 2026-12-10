@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import socket
 import threading
 import time
@@ -280,14 +281,14 @@ def test_snapshot_artifact_resource_oserror_is_typed(
 ) -> None:
     work = make_working_snapshot(project_root)
     (work / "results" / "blocked.bin").write_bytes(b"blocked")
-    original_read_bytes = Path.read_bytes
+    original_open = os.open
 
-    def read_bytes(path: Path) -> bytes:
-        if path.name == "blocked.bin":
+    def open_blocked(path: str | bytes | os.PathLike, flags: int, *args: Any, **kwargs: Any) -> int:
+        if Path(path).name == "blocked.bin":
             raise PermissionError("blocked for test")
-        return original_read_bytes(path)
+        return original_open(path, flags, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    monkeypatch.setattr(mcp_adapter.os, "open", open_blocked)
 
     payload = read_resource_error(server, "paleoast://snapshot/agent_001/artifact/results%2Fblocked.bin")
 

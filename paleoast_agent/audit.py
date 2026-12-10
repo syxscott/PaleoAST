@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import logging
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -10,8 +9,6 @@ from typing import Any
 
 from .jsoncodec import dumps_canonical
 from .paths import append_no_follow, checked_output_path
-
-logger = logging.getLogger(__name__)
 
 
 class AuditLog:
@@ -51,8 +48,9 @@ def _record_best_effort(
 ) -> None:
     try:
         AuditLog(project_root).record(tool, actor, status, details)
-    except Exception as exc:
-        logger.warning("Audit write failed for %s (%s): %s", tool, status, type(exc).__name__)
+    except Exception:
+        # Audit logging is best-effort and must not emit non-JSON CLI stderr.
+        return
 
 
 def audited_call(

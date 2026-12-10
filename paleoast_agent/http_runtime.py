@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import math
 import os
+import re
 from typing import Any
 
 import uvicorn
 from starlette.applications import Starlette
+from starlette.middleware.cors import CORSMiddleware
 from starlette.responses import JSONResponse, Response
 from starlette.types import ASGIApp, Receive, Scope, Send
 
@@ -15,6 +17,11 @@ from .http_transport import HttpTransportConfig
 from .operations import MetricsCollector, RateLimitExceeded, TokenBucketRateLimiter
 
 _HTTP_METHOD_LABELS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "CONNECT", "TRACE"})
+
+
+def _cors_origin_regex(allowed_origins: tuple[str, ...]) -> str | None:
+    patterns = [re.escape(origin[:-2]) + r":[0-9]+" for origin in allowed_origins if origin.endswith(":*")]
+    return "^(?:" + "|".join(patterns) + ")$" if patterns else None
 
 
 class MetricsMiddleware:
@@ -116,6 +123,16 @@ def build_http_app(server: Any, transport: str, config: HttpTransportConfig) -> 
             exempt_paths=("/healthz", config.metrics_path),
         )
     app.add_middleware(MetricsMiddleware, collector=collector)
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=list(config.allowed_origins),
+        allow_origin_regex=_cors_origin_regex(config.allowed_origins),
+        allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type", "Mcp-Session-Id", "MCP-Protocol-Version", "Last-Event-ID"],
+        expose_headers=["Mcp-Session-Id"],
+        allow_credentials=False,
+        max_age=600,
+    )
     return app
 
 

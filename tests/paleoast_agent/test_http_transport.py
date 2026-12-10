@@ -293,6 +293,68 @@ def test_http_transport_rejects_invalid_public_url(public_url: str) -> None:
         config.validate()
 
 
+def test_oidc_non_loopback_http_public_url_builds_resource_binding() -> None:
+    _require_mcp()
+    public_url = "http://paleoast.example/mcp"
+    config = HttpTransportConfig(
+        host="192.0.2.10",
+        port=8765,
+        oidc_issuer="https://issuer.example",
+        oidc_audience="paleoast-agent",
+        public_url=public_url,
+        allowed_hosts=("paleoast.example:*",),
+    )
+
+    config.validate()
+    kwargs = config.fastmcp_kwargs()
+
+    assert getattr(kwargs["token_verifier"], "_resource_server_url", None) == public_url
+    assert str(kwargs["auth"].resource_server_url).rstrip("/") == public_url
+
+
+def test_oidc_validate_checks_derived_resource_identifier(monkeypatch: pytest.MonkeyPatch) -> None:
+    config = HttpTransportConfig(
+        host="192.0.2.10",
+        port=8765,
+        oidc_issuer="https://issuer.example",
+        oidc_audience="paleoast-agent",
+        allowed_hosts=("paleoast.example:*",),
+    )
+    monkeypatch.setattr(HttpTransportConfig, "_listener_url", lambda self: "not-a-url")
+
+    with pytest.raises(ValueError, match="resource_server_url"):
+        config.validate()
+
+
+def test_oidc_verifier_is_bound_to_public_resource_url() -> None:
+    _require_mcp()
+    public_url = "https://paleoast.example/mcp"
+    config = HttpTransportConfig(
+        host="127.0.0.1",
+        port=8765,
+        oidc_issuer="https://issuer.example",
+        oidc_audience="paleoast-agent",
+        public_url=public_url,
+    )
+
+    kwargs = config.fastmcp_kwargs()
+
+    assert getattr(kwargs["token_verifier"], "_resource_server_url", None) == public_url
+    assert str(kwargs["auth"].resource_server_url).rstrip("/") == public_url
+
+
+def test_oidc_wildcard_without_public_url_requires_resource_binding() -> None:
+    config = HttpTransportConfig(
+        host="0.0.0.0",
+        oidc_issuer="https://issuer.example",
+        oidc_audience="paleoast-agent",
+        allowed_hosts=("paleoast.example:*",),
+    )
+
+    with pytest.raises(ValueError, match="public_url"):
+        config.validate()
+
+
 def test_fastmcp_accepts_generated_kwargs() -> None:
     _require_mcp()
     from mcp.server.fastmcp import FastMCP
