@@ -59,7 +59,7 @@ dev = [
     "hypothesis>=6.168.5",
 ]
 agent = [
-    "mcp>=1.26,<2",
+    "mcp>=2.3.0,<3",
     "PyJWT[crypto]>=2.10,<3",
 ]
 # The R bridge is its own extra, NOT part of `dev`, on purpose.
