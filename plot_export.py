@@ -181,11 +181,19 @@ def _apply_grayscale(figure: Figure) -> Callable[[], None]:
     """
     import numpy as np
 
-    def to_grey(value: Any) -> float:
+    def to_grey_rgba(value: Any) -> tuple[float, float, float, float]:
+        """Grey out a colour while keeping its alpha.
+
+        Returning a bare luma and calling it a colour name (``str(0.4)``)
+        forced alpha to 1.0, so every half-transparent line and bar came back
+        fully opaque in a greyscale export -- the one channel the caller had
+        deliberately set was the one channel that got dropped.
+        """
+
         rgba = matplotlib.colors.to_rgba(value)
         # ITU-R BT.601 luma weights.
         luma = 0.299 * rgba[0] + 0.587 * rgba[1] + 0.114 * rgba[2]
-        return float(luma)
+        return (float(luma), float(luma), float(luma), float(rgba[3]))
 
     # (artist, setter_name, original_value) triples recorded before the
     # mutation so they can be replayed in reverse on restore.
@@ -196,13 +204,13 @@ def _apply_grayscale(figure: Figure) -> Callable[[], None]:
         for line in ax.get_lines():
             original = line.get_color()
             restore.append((line, "set_color", original))
-            line.set_color(str(to_grey(original)))
+            line.set_color(to_grey_rgba(original))
         # Patches (bars, boxes, pie slices, ...).
         for patch in ax.patches:
             face = patch.get_facecolor()
             if face is not None and len(face) >= 3:
                 restore.append((patch, "set_facecolor", face))
-                patch.set_facecolor(str(to_grey(face)))
+                patch.set_facecolor(to_grey_rgba(face))
         # Collections (scatter, fill_between, ...): the face colour is
         # an (N, 4) array, so grey it row-wise.
         for coll in ax.collections:
@@ -324,10 +332,16 @@ def export_figure(figure: Figure, path: str, options: PlotExportOptions) -> str:
             restore_colors = _apply_grayscale(figure)
 
         facecolor = _resolve_background(figure, options)
+        # ``standard`` means "do not crop".  matplotlib has no such string --
+        # it takes "tight", a Bbox, or None -- so passing the option through
+        # verbatim made every "keep the margins" export fail inside savefig
+        # with ``AttributeError: 'str' object has no attribute 'size'``.
+        # ``None`` is matplotlib's "use the figure's own bounding box".
+        bbox_inches: Any = None if options.bbox_inches == "standard" else options.bbox_inches
         kwargs: dict[str, Any] = {
             "format": fmt,
             "dpi": options.dpi if fmt in {"png", "jpg"} else "figure",
-            "bbox_inches": options.bbox_inches,
+            "bbox_inches": bbox_inches,
             "metadata": options.metadata,
         }
         if facecolor is None:

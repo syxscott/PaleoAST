@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import errno
 import functools
 import hashlib
@@ -528,9 +529,18 @@ def build_server(
     def audited(name: str):
         def decorate(func):
             @functools.wraps(func)
-            def wrapper(*args: Any, **kwargs: Any) -> Any:
+            async def wrapper(*args: Any, **kwargs: Any) -> Any:
+                # The MCP SDK calls a plain (non-coroutine) tool function on the
+                # event-loop thread: ``FuncMetadata.call_fn_with_arg_validation``
+                # is ``return fn(**arguments)``, with no ``to_thread``.  A slow
+                # ``artifact_read`` therefore stalled every other request and the
+                # keepalive for its whole duration.  ``to_thread`` copies the
+                # current context, so ``resolve_project()`` still sees the
+                # caller's contextvars.
                 try:
-                    return audited_call(resolve_project(), name, "agent", func, *args, **kwargs)
+                    return await asyncio.to_thread(
+                        audited_call, resolve_project(), name, "agent", func, *args, **kwargs
+                    )
                 except AgentError as exc:
                     return {"error": exc.to_dict()}
 
@@ -554,9 +564,11 @@ def build_server(
     if project_resolver is not None:
 
         @tool(read_only=True)
-        def project_list() -> dict[str, Any]:
+        async def project_list() -> dict[str, Any]:
             """List projects available to this MCP server."""
-            return list_projects()
+            # Directory scanning is I/O; keep it off the event loop for the same
+            # reason the audited tools run in a worker thread.
+            return await asyncio.to_thread(list_projects)
 
     @tool(read_only=True)
     @audited("project_inspect")

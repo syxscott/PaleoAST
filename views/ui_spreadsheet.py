@@ -1333,11 +1333,29 @@ class ScientificSpreadsheet(QWidget):
         )
         self.dataChanged.emit()
 
+    def _selection_grid(self) -> tuple[list[int], list[int], set[tuple[int, int]] | None]:
+        """Return the rows, columns and exact cells the selection covers.
+
+        ``get_selected_data`` hands back the *bounding box* of the selection,
+        which is what an analysis wants but not what copy wants: selecting
+        (0, 0) and (2, 2) put all four corner values on the clipboard,
+        including the two cells the user never selected.
+        """
+
+        if self._data is None:
+            return [], [], None
+        selected = self._table.selectionModel().selectedIndexes()
+        if not selected:
+            return list(range(self._data.shape[0])), list(range(self._data.shape[1])), None
+        rows = sorted({index.row() for index in selected})
+        columns = sorted({index.column() for index in selected})
+        return rows, columns, {(index.row(), index.column()) for index in selected}
+
     def export_to_clipboard(self) -> None:
         """Export selected data to clipboard."""
-        selected_data = self.get_selected_data()
-        if selected_data is None:
+        if self._data is None:
             return
+        rows, columns, chosen = self._selection_grid()
 
         # Format as tab-separated text.
         # repr(), not "%g": the old f"{v:.6g}" silently truncated to 6
@@ -1345,13 +1363,19 @@ class ScientificSpreadsheet(QWidget):
         # pasting it back through import_from_clipboard stored 1234570.0 --
         # a lossy round trip with no warning. repr(round-trip) is exact.
         rows_str = []
-        for i in range(selected_data.shape[0]):
-            row = ["" if np.isnan(v) else repr(float(v)) for v in selected_data[i, :]]
-            rows_str.append("\t".join(row))
+        for row in rows:
+            cells = []
+            for column in columns:
+                if chosen is not None and (row, column) not in chosen:
+                    # Keep the column position of a scattered selection
+                    # without inventing a value for a cell nobody selected.
+                    cells.append("")
+                    continue
+                value = float(self._data[row, column])
+                cells.append("" if np.isnan(value) else repr(value))
+            rows_str.append("\t".join(cells))
 
-        text = "\n".join(rows_str)
-        clipboard = QApplication.clipboard()
-        clipboard.setText(text)
+        QApplication.clipboard().setText("\n".join(rows_str))
 
     def import_from_clipboard(self) -> None:
         """Import data from clipboard."""
@@ -1362,8 +1386,17 @@ class ScientificSpreadsheet(QWidget):
             return
 
         try:
-            # Parse tab-separated text
-            lines = text.strip().split("\n")
+            # Windows clipboards use CRLF; normalize first so a stray \r
+            # cannot turn the last cell of a row into NaN.
+            normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+            # A single trailing newline is not a row; everything else is data.
+            # ``text.strip()`` also removed the leading tab of a row whose first
+            # cell is missing, and the trailing tab of a row whose last cell is
+            # missing -- so copying [[nan, 2, 3], [4, 5, nan]] pasted back as a
+            # 2x2 matrix with every value shifted one column left.
+            lines = normalized.split("\n")
+            while lines and lines[-1] == "":
+                lines.pop()
             data = []
             max_cols = 0
             for line in lines:

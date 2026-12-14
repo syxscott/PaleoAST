@@ -505,9 +505,14 @@ class RScriptExporter:
         # still parsing cleanly, so no structural check can catch it.
         aes_parts = [f"x = .data$PC{pc1 + 1}", f"y = .data$PC{pc2 + 1}"]
         if group_col:
-            aes_parts.append(
-                "colour = factor(group, levels = c(" + ", ".join(_fmt_string(v) for v in group_col[2]) + "))"
-            )
+            # Every other group mapping in the generated script -- the shape
+            # aesthetic, the ellipse path, and GROUP_LEVELS/GROUP_COLOURS --
+            # uses R's default level order. Naming Python's order here made
+            # colour and shape disagree: with groups {"low", "high"} the colours
+            # ran low->high while the shapes ran high->low, so each class was
+            # drawn with another class's shape. Use the one order the rest of
+            # the script already agrees on.
+            aes_parts.append("colour = factor(group)")
         aes_expr = "aes(" + ", ".join(aes_parts) + ")"
 
         body = f"""

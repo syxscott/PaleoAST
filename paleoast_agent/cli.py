@@ -288,7 +288,11 @@ def _dispatch(args: argparse.Namespace) -> Any:
         recipe = loads_strict(recipe_text)
         if not isinstance(recipe, dict) or not isinstance(recipe.get("steps"), list):
             raise AgentError("invalid_workflow", "Workflow recipe must be an object with a list of steps")
-        seed = _validated_seed(args.seed)
+        # A replay has to reproduce the original run.  ``--seed`` still wins,
+        # but when it is omitted the seed recorded in the recipe is the only
+        # thing that can make the numbers come out the same again.
+        recorded_seed = recipe.get("seed")
+        seed = _validated_seed(args.seed if args.seed is not None else recorded_seed)
         if args.timeout is None:
             records = AnalysisService().run_workflow(working, recipe["steps"], seed)
             return [record.to_dict() for record in records]

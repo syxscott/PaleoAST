@@ -30,7 +30,7 @@ from .jsoncodec import dumps_canonical, to_jsonable
 from .locking import SnapshotLock
 from .matrix_codec import encode_matrix
 from .paths import checked_output_path, publish_files
-from .project import ProjectStore, utc_now
+from .project import Project, ProjectStore, utc_now
 from .reproducibility import environment_fingerprint, plugin_fingerprint
 from .runs import RunRecord
 
@@ -147,7 +147,10 @@ class AnalysisService:
             yield
             return
         root = Path(working_root).resolve()
-        ProjectStore(root).load()
+        # Manifest-only fail-fast probe.  This used to decode the whole matrix
+        # and throw it away one call before ``_run_analysis`` decoded the very
+        # same file again.
+        ProjectStore(root).load_manifest()
         with SnapshotLock(root.parent.parent, root.name):
             yield
 
@@ -236,7 +239,7 @@ class AnalysisService:
                 software=software,
                 plugin=plugin_info,
             )
-            self._write(working_root, record, traceback.format_exc(), started_clock=started_clock)
+            self._write(working_root, record, traceback.format_exc(), started_clock=started_clock, project=project)
             raise AgentError("analysis_failed", str(exc), {"run_id": run_id}) from exc
 
         record = RunRecord(
@@ -266,17 +269,19 @@ class AnalysisService:
             plugin=plugin_info,
         )
         if not success:
-            self._write(working_root, record, started_clock=started_clock)
+            self._write(working_root, record, started_clock=started_clock, project=project)
             raise AgentError("analysis_failed", str(outcome.error), {"run_id": run_id})
         try:
-            self._write_success(working_root, record, payload, project.matrix, started_clock=started_clock)
+            self._write_success(
+                working_root, record, payload, project.matrix, started_clock=started_clock, project=project
+            )
         except AgentError as exc:
             self._mark_failed(record, exc.code, str(exc), started_clock=started_clock)
-            self._write(working_root, record, started_clock=started_clock)
+            self._write(working_root, record, started_clock=started_clock, project=project)
             raise
         except Exception as exc:
             self._mark_failed(record, "artifact_failed", str(exc), started_clock=started_clock)
-            self._write(working_root, record, started_clock=started_clock)
+            self._write(working_root, record, started_clock=started_clock, project=project)
             raise AgentError("artifact_failed", str(exc), {"run_id": run_id}) from exc
         return record
 
@@ -318,7 +323,11 @@ class AnalysisService:
         store.load()
         store.write_json_at(
             "workflows/recipe.json",
-            {"format": "paleoast_recipe_v1", "steps": recipe_steps},
+            # The top-level seed decides every random draw in the run, and the
+            # steps do not carry it, so a recipe that omitted it could not be
+            # replayed: the same steps produced different numbers each time and
+            # nothing recorded why.
+            {"format": "paleoast_recipe_v1", "seed": seed, "steps": recipe_steps},
         )
         records: list[RunRecord] = []
         for step in steps:
@@ -370,19 +379,26 @@ class AnalysisService:
 
     @staticmethod
     def _project_entries(
-        store: ProjectStore, record: RunRecord, additional_paths: list[str]
+        store: ProjectStore,
+        record: RunRecord,
+        additional_paths: list[str],
+        project: Project | None = None,
     ) -> list[tuple[str, bytes]]:
-        project = store.load()
+        # ``_run_analysis`` already holds the project it just ran against; re-reading
+        # it here decoded the entire matrix a second time just to bump the
+        # manifest revision.
+        if project is None:
+            project = store.load()
         project.manifest["history"].append(
             {"run_id": record.run_id, "analysis": record.analysis, "status": record.status}
         )
         project.manifest["revision"] += 1
-        manifest, matrix = store.prepare_save(project, additional_paths)
-        matrix_relative = project.manifest["current_state"].get("matrix", "data/matrix.json")
-        return [
-            ("project.json", dumps_canonical(manifest).encode("utf-8")),
-            (matrix_relative, dumps_canonical(matrix).encode("utf-8")),
-        ]
+        # A run reads the matrix and never writes it, so the file on disk is
+        # already exactly what this would write.  Re-encoding it here cost a full
+        # encode plus canonical serialisation of every cell on every publish
+        # (~21 MB peak at 800x800) to produce identical bytes.
+        manifest, _matrix = store.prepare_save(project, additional_paths, include_matrix=False)
+        return [("project.json", dumps_canonical(manifest).encode("utf-8"))]
 
     def _publish_timing_update(
         self,
@@ -406,6 +422,7 @@ class AnalysisService:
         failure_log: str | None = None,
         *,
         started_clock: float | None = None,
+        project: Project | None = None,
     ) -> None:
         store = ProjectStore(working_root)
         if started_clock is not None:
@@ -426,7 +443,10 @@ class AnalysisService:
         entries.append((manifest_relative, manifest_bytes))
         entries.extend(
             self._project_entries(
-                store, record, [path.as_posix() if isinstance(path, Path) else str(path) for path, content in entries]
+                store,
+                record,
+                [path.as_posix() if isinstance(path, Path) else str(path) for path, content in entries],
+                project=project,
             )
         )
         publish_files(store.root, entries)
@@ -441,6 +461,7 @@ class AnalysisService:
         matrix: DataMatrix,
         *,
         started_clock: float | None = None,
+        project: Project | None = None,
     ) -> None:
         store = ProjectStore(working_root)
         staging_parent = checked_output_path(store.root, ".paleoast")
@@ -481,6 +502,7 @@ class AnalysisService:
                     store,
                     record,
                     [path.as_posix() if isinstance(path, Path) else str(path) for path, content in entries],
+                    project=project,
                 )
             )
             publish_files(store.root, entries)

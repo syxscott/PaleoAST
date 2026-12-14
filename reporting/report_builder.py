@@ -121,8 +121,7 @@ class ReportBuilder:
 
         # 文档内容
         self._title: str | None = None
-        self._authors: list[str] = []
-        self._affiliations: list[str] = []
+        self._authors: list[dict[str, str]] = []
         self._date: str | None = None
         self._abstract: str | None = None
 
@@ -155,10 +154,21 @@ class ReportBuilder:
         return self
 
     def add_author(self, name: str, affiliation: str | None = None, email: str | None = None) -> ReportBuilder:
-        """添加作者"""
-        self._authors.append(_escape_latex(name))
-        if affiliation:
-            self._affiliations.append(affiliation)
+        """添加作者（可附带机构与邮箱）
+
+        ``affiliation`` and ``email`` used to be accepted and dropped:
+        ``self._affiliations`` was appended to but never rendered, and ``email``
+        was not stored at all. A report built from the GUI therefore lost both,
+        silently, even though the caller had supplied them.
+        """
+
+        self._authors.append(
+            {
+                "name": _escape_latex(name),
+                "affiliation": _escape_latex(affiliation) if affiliation else "",
+                "email": _escape_latex(email) if email else "",
+            }
+        )
         return self
 
     def set_date(self, date: str | None = None) -> ReportBuilder:
@@ -381,7 +391,12 @@ class ReportBuilder:
 
         lines.append("\\large")
         for author in self._authors:
-            lines.append(f"{{{author}}}")
+            lines.append(f"{{{author['name']}}}")
+            details = [author[field] for field in ("affiliation", "email") if author.get(field)]
+            if details:
+                lines.append("\\normalsize")
+                lines.append("{" + " \\, \\textbar\\, ".join(details) + "}")
+                lines.append("\\large")
             lines.append("\\vspace{0.5cm}")
 
         if self._date:

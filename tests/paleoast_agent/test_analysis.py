@@ -334,3 +334,20 @@ def test_workflow_rejects_invalid_project_before_writing_recipe(tmp_path: Path) 
 
     assert caught.value.code == "invalid_project"
     assert not (root / "workflows" / "recipe.json").exists()
+
+
+def test_workflow_recipe_records_the_seed_needed_to_replay_it(tmp_path: Path) -> None:
+    """A recipe without its seed cannot be replayed.
+
+    The seed decides every random draw in the run and the steps do not carry
+    it, so re-running a recorded recipe produced different numbers with nothing
+    to say why.
+    """
+
+    work = working_project(tmp_path)
+    AnalysisService().run_workflow(work, [{"analysis": "pca", "params": {"n_components": 1}}], seed=7)
+
+    recipe = read_json(work / "workflows" / "recipe.json")
+
+    assert recipe["seed"] == 7
+    assert recipe["format"] == "paleoast_recipe_v1"

@@ -146,6 +146,11 @@ class AgentBridgeServer(QObject):
         self._shutdown_futures: list[Future] = []
         self._executor_shutdown = False
         self._export_lock = threading.Lock()
+        # Guards the "decide, then write" step of an approved patch.  The
+        # decision to apply and the application itself have to be one atomic
+        # step with respect to close(): otherwise close() could land between
+        # them, mark the approval failed, and leave the patch written anyway.
+        self._approval_side_effect_lock = threading.Lock()
         self._lock = threading.RLock()
         self._closed = False
         self._generation = 0
@@ -182,6 +187,25 @@ class AgentBridgeServer(QObject):
                     "GUI Bridge closed before the approval completed",
                     {"retryable": True},
                 ).to_dict()
+
+    def _approval_side_effect_cancelled(self) -> dict[str, Any] | None:
+        """Return an error when an approval must not touch the project any more.
+
+        ``close()`` flips ``_closed`` and marks in-flight approvals as failed
+        while a worker thread is already past its status check, so the check has
+        to happen again immediately before ``PatchService.apply``/``rollback``.
+        Taken under the lock, this either sees a live bridge or a closed one --
+        never the half state that let a "failed" approval write to disk.
+        """
+
+        with self._lock:
+            if not self._closed:
+                return None
+        return AgentError(
+            "bridge_closed",
+            "GUI Bridge closed before the approval was applied; nothing was written",
+            {"retryable": True, "applied": False},
+        ).to_dict()
 
     def bind_project(self, project_root: Path, *, expected_gui_state_hash: str | None = None) -> None:
         self._bind_project(project_root, expected_gui_state_hash=expected_gui_state_hash)
@@ -299,6 +323,26 @@ class AgentBridgeServer(QObject):
                 "actual_gui_state_hash": self._gui_state_hash,
             },
         )
+
+    def _commit_approval_status(self, approval_id: str, status: str, error: dict[str, Any] | None = None) -> None:
+        """Publish an approval status to the stored record.
+
+        The stored record is what ``close()`` reads when it decides which
+        in-flight approvals to fail.  The worker used to update it only after
+        the work had finished, so an approval whose patch had already landed
+        was still recorded as "in_progress" and close() marked it failed --
+        the same state-versus-fact mismatch this whole path is about.
+        """
+
+        with self._lock:
+            current = self._approvals.get(approval_id)
+            if current is None:
+                return
+            current["status"] = status
+            if error is not None:
+                current["error"] = error
+            else:
+                current.pop("error", None)
 
     def _approval_content_error(self, approval: dict[str, Any]) -> AgentError | None:
         project_root = Path(approval["project_root"])
@@ -1091,37 +1135,68 @@ class AgentBridgeServer(QObject):
             if audit_error is not None:
                 approval["audit_error"] = audit_error
             return {"approval": approval}
-        try:
-            if approval["action"] == "rollback":
-                result = PatchService.rollback(
+        # The decision to write and the write itself are one atomic step with
+        # respect to close().  Checking ``_closed`` and then releasing the lock
+        # left a window in which close() could mark this approval failed while
+        # the patch still landed on disk -- the caller would hold "failed" while
+        # the journal said "applied", and a retry would apply it twice.
+        with self._approval_side_effect_lock:
+            cancelled = self._approval_side_effect_cancelled()
+            if cancelled is not None:
+                # ``close()`` has already told the caller this approval failed
+                # with ``bridge_closed``, so writing the patch now would leave
+                # the journal at "applied" while the caller holds "failed".
+                # Refuse the side effect and report honestly that nothing was
+                # written.
+                approval["status"] = "failed"
+                approval["error"] = cancelled
+                audit_error = self._write_audit(
                     project_root,
-                    approval["patch_id"],
+                    "patch_approval",
+                    "gui",
+                    "failed",
+                    {"patch_id": approval["patch_id"], "code": cancelled["code"]},
                     approval_id,
-                    expected_backup_hash=approval["backup_hash"],
                 )
-                approval["status"] = "rolled_back"
-            else:
-                result = PatchService.apply(
+                if audit_error is not None:
+                    approval["audit_error"] = audit_error
+                return {"approval": approval}
+            try:
+                if approval["action"] == "rollback":
+                    result = PatchService.rollback(
+                        project_root,
+                        approval["patch_id"],
+                        approval_id,
+                        expected_backup_hash=approval["backup_hash"],
+                    )
+                    approval["status"] = "rolled_back"
+                else:
+                    result = PatchService.apply(
+                        project_root,
+                        approval["patch_id"],
+                        approval_id,
+                        expected_patch_hash=approval["patch_hash"],
+                    )
+                    approval["status"] = "applied"
+            except Exception as exc:
+                approval["status"] = "failed"
+                approval["error"] = self._error_dict(exc)
+                audit_error = self._write_audit(
                     project_root,
-                    approval["patch_id"],
+                    "patch_approval",
+                    "gui",
+                    "failed",
+                    {"patch_id": approval["patch_id"], "code": approval["error"]["code"]},
                     approval_id,
-                    expected_patch_hash=approval["patch_hash"],
                 )
-                approval["status"] = "applied"
-        except Exception as exc:
-            approval["status"] = "failed"
-            approval["error"] = self._error_dict(exc)
-            audit_error = self._write_audit(
-                project_root,
-                "patch_approval",
-                "gui",
-                "failed",
-                {"patch_id": approval["patch_id"], "code": approval["error"]["code"]},
-                approval_id,
-            )
-            if audit_error is not None:
-                approval["audit_error"] = audit_error
-            return {"approval": approval}
+                if audit_error is not None:
+                    approval["audit_error"] = audit_error
+                return {"approval": approval}
+            # The write is done: publish the status before releasing the
+            # side-effect lock, so a close() that arrives right now sees
+            # "applied" instead of "in_progress" and does not overwrite it
+            # with a failure.
+            self._commit_approval_status(approval_id, approval["status"], approval.get("error"))
         approval["result"] = result
         audit_error = self._write_audit(
             project_root,
@@ -1236,6 +1311,13 @@ class AgentBridgeServer(QObject):
     def close(self, timeout_ms: int = 0) -> bool:
         if timeout_ms < 0:
             raise ValueError("timeout_ms must be non-negative")
+        # Same lock order as the approval worker (side-effect lock, then
+        # ``_lock``): close() waits for an in-flight apply to finish, so the
+        # approval it marks as failed is one that really did not write.
+        with self._approval_side_effect_lock:
+            return self._close_locked(timeout_ms)
+
+    def _close_locked(self, timeout_ms: int) -> bool:
         with self._lock:
             if not self._closed:
                 self._closed = True

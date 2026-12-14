@@ -1240,6 +1240,7 @@ class ImportDialog(QDialog):
                     self, _("Import Error"), _("pandas is required for data import. Install with: pip install pandas")
                 )
                 return
+            from utils.csv_io import coerce_numeric_frame, detect_label_column, read_csv_with_fallback
 
             na_values = [v.strip() for v in self._na_values_edit.text().split(",")]
             if not na_values or na_values == [""]:
@@ -1277,7 +1278,10 @@ class ImportDialog(QDialog):
                     delimiter = "\t"
                 else:
                     delimiter = " "
-                df = pd.read_csv(
+                # Same encoding fallback as the menu import and drag-and-drop:
+                # a CP936 file from Chinese-locale Excel raises here otherwise,
+                # while loading fine through the other two entry points.
+                df, _encoding = read_csv_with_fallback(
                     filepath,
                     delimiter=delimiter,
                     header=0 if has_header else None,
@@ -1286,7 +1290,22 @@ class ImportDialog(QDialog):
                     na_values=na_values,
                 )
 
-            data = df.values.astype(float)
+            # A text identifier column is the first thing a spreadsheet has, and
+            # ``df.values.astype(float)`` used to die on it with "could not
+            # convert string to float" -- an error the user cannot act on, for a
+            # file the menu import loads happily because it detects the label
+            # column.  Apply the same rule when the checkbox is off, then report
+            # any remaining text column instead of raising a raw numpy error.
+            if not self._row_labels_check.isChecked() and df.shape[1] > 1 and detect_label_column(df):
+                df = df.set_index(df.columns[0])
+            data, text_columns = coerce_numeric_frame(df)
+            if text_columns:
+                raise ValueError(
+                    _(
+                        "These columns hold no numbers: {0}. Tick 'first column contains row labels' "
+                        "or check the column delimiter."
+                    ).format(", ".join(text_columns))
+                )
             row_labels = list(df.index.astype(str))
             col_labels = list(df.columns.astype(str))
 

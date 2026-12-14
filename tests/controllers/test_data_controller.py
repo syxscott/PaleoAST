@@ -288,3 +288,39 @@ def test_load_csv_async_cancelled_before_start(tmp_path):
     assert spy_result.wait(5000), "result_ready should be emitted with None"
     assert spy_result[0][0] is None
     assert len(spy_cancelled) == 1, "cancelled signal should be emitted exactly once"
+
+
+def test_export_csv_keeps_the_previous_file_when_the_delimiter_is_invalid(tmp_path):
+    """An invalid delimiter used to truncate the file it was writing to.
+
+    ``open(filepath, "w")`` ran before ``csv.writer`` validated the delimiter, so
+    the destination was already empty when the error was raised and the user's
+    previous export was gone.
+    """
+
+    from controllers.data_controller import DataController
+    from utils.exceptions import FileOperationError
+
+    controller = DataController()
+    controller.load_numpy(np.array([[1.0, 2.0], [3.0, 4.0]]))
+    target = tmp_path / "export.csv"
+    target.write_text("previous content", encoding="utf-8")
+
+    with pytest.raises(FileOperationError):
+        controller.export_csv(str(target), delimiter="||")
+
+    assert target.read_text(encoding="utf-8") == "previous content"
+    assert not (tmp_path / "export.csv.tmp").exists()
+
+
+def test_export_csv_writes_the_labels_and_leaves_no_temp_file(tmp_path):
+    from controllers.data_controller import DataController
+
+    controller = DataController()
+    controller.load_numpy(np.array([[1.0, 2.0], [3.0, 4.0]]))
+    target = tmp_path / "ok.csv"
+
+    controller.export_csv(str(target), delimiter=",")
+
+    assert target.read_text(encoding="utf-8").splitlines()[0] == ",Var_1,Var_2"
+    assert not (tmp_path / "ok.csv.tmp").exists()

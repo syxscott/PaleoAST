@@ -11,7 +11,7 @@ from models.data_matrix import DataMatrix
 from plot_export import PlotExportOptions, export_figure
 from visualization.pca_plot import PCAPlotter
 
-from .hashing import hash_file
+from .hashing import sha256_bytes
 from .jsoncodec import loads_strict
 from .paths import atomic_write_bytes, checked_output_path
 from .project import ProjectStore
@@ -60,7 +60,11 @@ class ArtifactService:
                             str(temporary),
                             PlotExportOptions(format=image_format, dpi=300, background="white"),
                         )
-                        atomic_write_bytes(destination, temporary.read_bytes())
+                        # Hash the bytes we just read instead of reading the
+                        # destination back a second time: every figure used to
+                        # be written once and fully read twice for the manifest.
+                        image_bytes = temporary.read_bytes()
+                        atomic_write_bytes(destination, image_bytes)
                     finally:
                         temporary.unlink(missing_ok=True)
                     artifacts.append(
@@ -69,7 +73,7 @@ class ArtifactService:
                             "kind": "figure",
                             "format": image_format,
                             "mime_type": "image/png" if image_format == "png" else "image/svg+xml",
-                            "sha256": hash_file(destination),
+                            "sha256": sha256_bytes(image_bytes),
                         }
                     )
             finally:

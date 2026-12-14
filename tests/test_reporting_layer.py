@@ -255,3 +255,35 @@ class TestTableAndMatrixConversion:
             pytest.fail(f"include_figure raised on a missing file: {type(exc).__name__}: {exc}")
         else:
             assert isinstance(result, str)
+
+
+def test_author_affiliation_and_email_reach_the_title_page():
+    """``add_author`` used to accept both and silently drop them.
+
+    ``email`` was never stored at all, and ``_affiliations`` was appended to for
+    every author and then never rendered, so a report built from the GUI came
+    out with names only.
+    """
+
+    builder = ReportBuilder()
+    builder.set_title("Demo")
+    builder.add_author("A. Smith", "Institute of Geology", "a@example.org")
+    builder.add_author("B. Li", affiliation="Key Laboratory")
+
+    titlepage = "\n".join(builder._generate_titlepage())
+
+    assert "A. Smith" in titlepage
+    assert "Institute of Geology" in titlepage
+    assert "a@example.org" in titlepage
+    assert "Key Laboratory" in titlepage
+
+
+def test_author_details_are_escaped_for_latex():
+    builder = ReportBuilder()
+    builder.add_author("R&D Group", "Inst_1", "a_b@example.org")
+
+    titlepage = "\n".join(builder._generate_titlepage())
+
+    assert "R\\&D Group" in titlepage
+    assert "Inst\\_1" in titlepage
+    assert "a\\_b@example.org" in titlepage

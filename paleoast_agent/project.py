@@ -41,8 +41,26 @@ def utc_now() -> str:
 
 
 class ProjectStore:
+    #: Entries that a *failed* ``create`` leaves in the target directory: its own
+    #: audit trail plus the temp files an interrupted atomic write may strand.
+    #:
+    #: "Directory is not empty" used to mean "project exists", but the audit write
+    #: is best-effort and wraps the create call.  So one rejected attempt (bad
+    #: parameters, a declined confirmation, a permissions error) left nothing but
+    #: ``audit.jsonl`` behind, and every later attempt died with ``project_exists``
+    #: on a directory that held no project at all.  Only real content blocks
+    #: creation now, so a failed attempt stays retryable.
+    CREATE_LEFTOVER_NAMES = frozenset(
+        {"audit.jsonl", "project.json.tmp", "project.json.tmp.tmp", "agent-bridge.json", ".paleoast"}
+    )
+
     def __init__(self, root: Path | str) -> None:
         self.root = Path(root).resolve()
+
+    def _blocking_entries(self) -> list[str]:
+        if not self.root.exists():
+            return []
+        return sorted(entry.name for entry in self.root.iterdir() if entry.name not in self.CREATE_LEFTOVER_NAMES)
 
     def create(
         self,
@@ -50,8 +68,12 @@ class ProjectStore:
         matrix: DataMatrix,
         initial_results: dict[str, Any] | None = None,
     ) -> Project:
-        if self.root.exists() and any(self.root.iterdir()):
-            raise AgentError("project_exists", f"Project directory is not empty: {self.root}")
+        blocking = self._blocking_entries()
+        if blocking:
+            raise AgentError(
+                "project_exists",
+                f"Project directory already holds content: {self.root} ({', '.join(blocking[:3])})",
+            )
         if not isinstance(name, str) or not name:
             raise AgentError("invalid_project", "Project name must be a non-empty string")
         if initial_results is not None and not isinstance(initial_results, dict):
@@ -169,7 +191,15 @@ class ProjectStore:
                 if is_protected_project_path(relative):
                     raise AgentError("invalid_project", "Project state cannot reference infrastructure paths")
 
-    def load(self, root: Path | None = None) -> Project:
+    def load_manifest(self, root: Path | None = None) -> tuple[Path, dict[str, Any]]:
+        """Read and validate ``project.json`` without decoding the matrix.
+
+        Callers that only need project metadata -- result restoration, the GUI
+        Bridge, pre-flight validation -- used to pay for a full matrix decode on
+        every call.  At 800x800 that builds and discards several megabytes of
+        numpy data and Python objects for a manifest that never mentions a cell.
+        """
+
         base = Path(root).resolve() if root is not None else self.root
         manifest_path = checked_output_path(base, "project.json")
         try:
@@ -179,6 +209,10 @@ class ProjectStore:
         except UnicodeDecodeError as exc:
             raise AgentError("invalid_project", "Project manifest is not valid UTF-8") from exc
         self._validate_manifest(manifest)
+        return base, manifest
+
+    def load(self, root: Path | None = None) -> Project:
+        base, manifest = self.load_manifest(root)
         matrix_relative = manifest["current_state"].get("matrix", "data/matrix.json")
         matrix_path = checked_project_path(base, matrix_relative)
         try:
@@ -191,14 +225,23 @@ class ProjectStore:
         return Project(base, manifest, matrix)
 
     def prepare_save(
-        self, project: Project, additional_paths: Iterable[str] = ()
-    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        self,
+        project: Project,
+        additional_paths: Iterable[str] = (),
+        *,
+        include_matrix: bool = True,
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
         self._validate_manifest(project.manifest)
         matrix_relative = project.manifest["current_state"].get("matrix", "data/matrix.json")
         checked_project_path(project.root, matrix_relative)
         for directory in ("results", "figures", "manifests"):
             checked_output_path(project.root, directory)
-        matrix_payload = encode_matrix(project.matrix)
+        # Encoding the matrix is by far the most expensive part of a save, and
+        # an analysis run never changes it.  ``include_matrix=False`` lets a
+        # caller publish only the manifest and leave the existing
+        # ``data/matrix.json`` alone instead of re-encoding and rewriting bytes
+        # that are already on disk.
+        matrix_payload = encode_matrix(project.matrix) if include_matrix else None
         project.manifest["updated_at"] = utc_now()
         additional = list(additional_paths)
         project.manifest["current_state"]["results"] = sorted(
@@ -218,6 +261,8 @@ class ProjectStore:
     def save(self, project: Project) -> None:
         manifest, matrix_payload = self.prepare_save(project)
         matrix_relative = project.manifest["current_state"].get("matrix", "data/matrix.json")
+        if matrix_payload is None:  # pragma: no cover - include_matrix defaults to True
+            raise AgentError("invalid_project", "Saving a project requires the matrix payload")
         publish_files(
             project.root,
             (
@@ -231,12 +276,15 @@ class ProjectStore:
         self.write_json(destination, payload)
 
     def load_results(self) -> dict[str, Any]:
-        project = self.load()
-        checked_output_path(project.root, "results")
+        # The matrix is not needed to restore results, and decoding it here
+        # meant every caller that also wanted the matrix (the GUI Bridge does
+        # both, one after the other) built the whole thing twice.
+        base, _manifest = self.load_manifest()
+        checked_output_path(base, "results")
         restored: dict[str, Any] = {}
-        for path in sorted((project.root / "results").glob("*.json")):
-            relative = path.relative_to(project.root)
-            checked_output_path(project.root, relative)
+        for path in sorted((base / "results").glob("*.json")):
+            relative = path.relative_to(base)
+            checked_output_path(base, relative)
             payload = loads_strict(path.read_text(encoding="utf-8"))
             if isinstance(payload, dict) and payload.get("format") == GUI_RESULT_FORMAT:
                 cache_key = payload.get("cache_key")

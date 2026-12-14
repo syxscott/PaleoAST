@@ -597,7 +597,19 @@ class ProjectRegistry:
                 else:
                     if parent_descriptor is None:
                         raise AgentError("registry_io_error", "Registry parent protection is unavailable")
-                    descriptor = os.open(lock_path.name, flags, 0o600, dir_fd=parent_descriptor)
+                    try:
+                        descriptor = os.open(lock_path.name, flags, 0o600, dir_fd=parent_descriptor)
+                    except FileNotFoundError:
+                        # Darwin's openat(O_CREAT | O_NOFOLLOW, dir_fd=...) has
+                        # been seen to report ENOENT for a lock file another
+                        # process is creating at the same moment; it failed the
+                        # macOS CI job while the same test passed on Linux and
+                        # Windows. The path has already been refused if it is a
+                        # symlink or reparse point, and the stat comparison
+                        # below still verifies the descriptor against the path,
+                        # so falling back to a full-path open keeps the checks
+                        # and stops one lost race from failing the registry.
+                        descriptor = os.open(lock_path, flags, 0o600)
             except OSError as exc:
                 if exc.errno == errno.ELOOP:
                     raise AgentError("path_escape", "Registry lock must not be a symbolic link") from exc

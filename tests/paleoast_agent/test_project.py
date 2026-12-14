@@ -320,3 +320,41 @@ def test_initial_result_filename_collisions_are_case_insensitive(tmp_path):
 
     assert caught.value.code == "result_name_collision"
     assert not root.exists()
+
+
+def test_failed_create_leaves_the_directory_retryable(tmp_path):
+    """A rejected create must not block the next attempt.
+
+    The audit write is best-effort and wraps the create call, so a failure used
+    to leave ``audit.jsonl`` behind. "Directory is not empty" then reported
+    ``project_exists`` for a directory that held no project at all, and the only
+    way out was to delete it by hand.
+    """
+
+    root = tmp_path / "retry"
+    root.mkdir()
+    (root / "audit.jsonl").write_text('{"status": "failed"}\n', encoding="utf-8")
+
+    project = ProjectStore(root).create(name="retry", matrix=make_matrix())
+
+    assert project.matrix.shape == (2, 2)
+    assert (root / "project.json").exists()
+    # A real project still blocks a second create.
+    with pytest.raises(AgentError) as caught:
+        ProjectStore(root).create(name="again", matrix=make_matrix())
+    assert caught.value.code == "project_exists"
+
+
+def test_load_results_does_not_need_the_matrix(tmp_path):
+    """Restoring results must not decode the matrix it never uses."""
+
+    root = tmp_path / "results-only"
+    ProjectStore(root).create(name="results-only", matrix=make_matrix())
+    store = ProjectStore(root)
+    store.write_json_at(
+        "results/gui_cache.json", {"format": "paleoast_gui_result_v1", "cache_key": "k", "value": {"n": 1}}
+    )
+    # Make the matrix unreadable: a manifest-only restore must still work.
+    (root / "data" / "matrix.json").write_text("not json", encoding="utf-8")
+
+    assert store.load_results() == {"k": {"n": 1}}

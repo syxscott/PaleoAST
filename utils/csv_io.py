@@ -21,6 +21,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
 logger = logging.getLogger(__name__)
@@ -68,3 +69,45 @@ def read_csv_with_fallback(path: str, **kwargs: Any) -> tuple[pd.DataFrame, str]
         if last_error is not None
         else UnicodeDecodeError("utf-8", b"", 0, 1, "could not decode CSV with any known encoding")
     )
+
+
+def detect_label_column(df: pd.DataFrame) -> bool:
+    """True when the first column looks like row labels rather than a variable.
+
+    A table saved from Excel frequently starts with a text identifier column
+    (``site``, a taxon name, a specimen number).  Treating it as a numeric
+    variable produces an all-NaN column and an analysis that then fails for a
+    reason that looks unrelated.
+    """
+
+    if df.shape[1] == 0:
+        return False
+    first_column = df.iloc[:, 0]
+    try:
+        pd.to_numeric(first_column, errors="raise")
+        first_column_is_numeric = True
+    except (ValueError, TypeError):
+        first_column_is_numeric = False
+    return (not first_column_is_numeric) or (
+        first_column.dtype == object and first_column.nunique() == len(first_column)
+    )
+
+
+def coerce_numeric_frame(df: pd.DataFrame) -> tuple[np.ndarray, list[str]]:
+    """Return ``(float matrix, names of the columns that held no numbers)``.
+
+    ``df.values`` keeps ``object`` dtype as soon as one column is text, and the
+    resulting array then hit an ``astype(float)`` far from the import -- inside a
+    Qt slot, where PyQt turns an escaping exception into an abort rather than a
+    traceback.  Coercing here keeps every import path returning a real float
+    array and reports the text columns instead of loading them as blank ones.
+    """
+
+    numeric = df.apply(pd.to_numeric, errors="coerce")
+    data = numeric.to_numpy(dtype=float)
+    fully_text = [
+        str(numeric.columns[index])
+        for index in range(numeric.shape[1])
+        if numeric.shape[0] > 0 and bool(numeric.iloc[:, index].isna().all())
+    ]
+    return data, fully_text

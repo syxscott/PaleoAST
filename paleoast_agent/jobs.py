@@ -739,13 +739,22 @@ class JobManager:
             return self._status_unlocked(job)
 
     def _watch_cancel_markers(self) -> None:
-        while not self._watcher_stop.wait(0.02):
+        # This watcher wakes, takes the lock and builds a list even when no job
+        # is queued.  A fixed 20 ms sleep therefore cost every idle project 50
+        # wake-ups a second, forever -- three projects meant 150/s of pure
+        # overhead.  Only a *queued* job can be cancelled through this path, so
+        # the fast interval is only needed while something is actually queued.
+        active_interval = 0.02
+        idle_interval = 0.5
+        interval = idle_interval
+        while not self._watcher_stop.wait(interval):
             with self._lock:
                 job_ids = [
                     job.job_id
                     for job in self._jobs.values()
                     if job.status == "queued" and job.persistence_error is None
                 ]
+            interval = active_interval if job_ids else idle_interval
             for job_id in job_ids:
                 try:
                     if self._store.has_cancel(job_id):

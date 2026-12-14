@@ -948,3 +948,126 @@ def test_agent_export_clears_explicit_metadata_on_new_data_load(qapp):
     exported, _results = window._agent_project_provider()
 
     assert exported.get_column_metadata("x")["data_type"] == "nominal"
+
+
+def test_closed_bridge_never_writes_the_approved_patch(qapp, tmp_path, monkeypatch):
+    """close() reports the approval as failed, so nothing may reach the project.
+
+    The worker thread is already past its status check when close() marks the
+    approval failed with ``bridge_closed``.  Before the guard, PatchService.apply
+    still ran: the journal said "applied", the caller held "failed", and a retry
+    would have applied the same patch twice.
+    """
+
+    matrix = DataMatrix([[1.0]], col_labels=["x"])
+    root = tmp_path / "closed-project"
+    ProjectStore(root).create(name="closed-project", matrix=matrix)
+    bridge = AgentBridgeServer(lambda: (matrix, {}))
+    bridge.start()
+    bridge.bind_project(root)
+    applied = []
+
+    def record_apply(*args, **kwargs):
+        applied.append((args, kwargs))
+        return {"patched": True}
+
+    monkeypatch.setattr(PatchService, "apply", staticmethod(record_apply))
+    monkeypatch.setattr(bridge, "_approval_content_error", lambda approval: None)
+    prepared = {
+        "patch_id": "agent_001",
+        "action": "apply",
+        "status": "in_progress",
+        "project_root": str(root),
+        "patch_hash": "0" * 64,
+        "gui_state_hash": bridge._gui_state_digest(matrix, {}),
+    }
+    try:
+        bridge.close()
+        outcome = bridge._execute_approval_work("approval-1", prepared, True)
+    finally:
+        bridge.close()
+
+    assert applied == [], "a closed bridge must not apply the patch"
+    approval = outcome["approval"]
+    assert approval["status"] == "failed"
+    assert approval["error"]["code"] == "bridge_closed"
+    assert approval["error"]["details"]["applied"] is False
+    assert approval["error"]["details"]["retryable"] is True
+
+
+def test_close_racing_an_approval_never_leaves_a_written_patch_marked_failed(qapp, tmp_path, monkeypatch):
+    """close() must not slip between "decide to apply" and "apply".
+
+    The check and the write used to be separate steps, so a close() landing
+    between them marked the approval failed while the patch still landed on
+    disk -- the caller held "failed", the journal said "applied", and a retry
+    applied the same patch twice.
+    """
+
+    matrix = DataMatrix([[1.0]], col_labels=["x"])
+    root = tmp_path / "racing-project"
+    ProjectStore(root).create(name="racing-project", matrix=matrix)
+    bridge = AgentBridgeServer(lambda: (matrix, {}))
+    bridge.start()
+    bridge.bind_project(root)
+    applied = []
+    inside_apply = threading.Event()
+    release_apply = threading.Event()
+    apply_finished = threading.Event()
+
+    def blocking_apply(*args, **kwargs):
+        applied.append(True)
+        inside_apply.set()
+        release_apply.wait(3)
+        apply_finished.set()
+        return {"patched": True}
+
+    monkeypatch.setattr(PatchService, "apply", staticmethod(blocking_apply))
+    monkeypatch.setattr(bridge, "_approval_content_error", lambda approval: None)
+    prepared = {
+        "patch_id": "agent_001",
+        "action": "apply",
+        "status": "in_progress",
+        "project_root": str(root),
+        "patch_hash": "0" * 64,
+        "gui_state_hash": bridge._gui_state_digest(matrix, {}),
+    }
+    bridge._approvals["approval-1"] = dict(prepared)
+    outcome_holder = {}
+
+    def worker():
+        outcome_holder["outcome"] = bridge._execute_approval_work("approval-1", prepared, True)
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    try:
+        assert inside_apply.wait(2), "the apply never started"
+        # close() runs while the write is in flight.  It must not return
+        # before that write is finished: returning early is exactly what let
+        # it report the approval as failed while the patch was still landing.
+        close_returned = threading.Event()
+
+        def closer():
+            bridge.close()
+            close_returned.set()
+
+        close_thread = threading.Thread(target=closer, daemon=True)
+        close_thread.start()
+        assert not close_returned.wait(0.4), "close() returned while a write was in flight"
+        release_apply.set()
+        thread.join(3)
+        assert not thread.is_alive()
+        assert close_returned.wait(3), "close() never returned"
+        assert apply_finished.is_set()
+    finally:
+        release_apply.set()
+        thread.join(3)
+        bridge.close()
+
+    approval = outcome_holder["outcome"]["approval"]
+    assert approval["status"] == "applied"
+    # The stored record must agree with the disk: no failure on top of an
+    # applied patch.
+    stored = bridge._approvals["approval-1"]
+    assert stored["status"] == "applied"
+    assert "error" not in stored

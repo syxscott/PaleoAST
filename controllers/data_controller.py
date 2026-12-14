@@ -16,6 +16,7 @@ version: 1.1.0
 
 import csv
 import logging
+import os
 import threading
 from pathlib import Path
 from typing import Any
@@ -25,7 +26,7 @@ import numpy.typing as npt
 
 from models.data_matrix import DataMatrix
 from models.state_manager import get_state_manager
-from utils.csv_io import read_csv_with_fallback
+from utils.csv_io import coerce_numeric_frame, detect_label_column, read_csv_with_fallback
 from utils.exceptions import FileOperationError, ValidationError
 
 logger = logging.getLogger(__name__)
@@ -429,7 +430,8 @@ class DataController:
                     raise FileOperationError(f"File not found: {filepath}")
 
                 try:
-                    import pandas as pd
+                    # Availability probe only: the frame work happens in utils.csv_io.
+                    import pandas as pd  # noqa: F401
                 except ImportError:
                     raise FileOperationError("pandas is required for CSV import. Install with: pip install pandas")
 
@@ -469,24 +471,14 @@ class DataController:
                 else:
                     row_labels = None
 
-                # Auto-detect string (non-numeric) columns and treat them as
-                # row labels if the user didn't explicitly set has_row_labels.
-                if not has_row_labels and row_labels is None:
-                    # Check if the first column is non-numeric
-                    first_col = df.iloc[:, 0]
-                    try:
-                        pd.to_numeric(first_col, errors="raise")
-                        first_col_is_numeric = True
-                    except (ValueError, TypeError):
-                        first_col_is_numeric = False
-                    # Also check: if first column has all unique string-like values
-                    if not first_col_is_numeric or (
-                        first_col.dtype == object and first_col.nunique() == len(first_col)
-                    ):
-                        row_labels = first_col.astype(str).tolist()
-                        df = df.iloc[:, 1:]
-                        if df.shape[1] == 0:
-                            raise FileOperationError("CSV contains only a label column; no numeric variables to load")
+                # Auto-detect a text label column, using the same rule as the
+                # drag-and-drop and dialog import paths so the three entries
+                # cannot disagree about what a "label column" is.
+                if not has_row_labels and row_labels is None and detect_label_column(df):
+                    row_labels = df.iloc[:, 0].astype(str).tolist()
+                    df = df.iloc[:, 1:]
+                    if df.shape[1] == 0:
+                        raise FileOperationError("CSV contains only a label column; no numeric variables to load")
 
                 # Extract column labels (header row already consumed by pandas)
                 if has_header:
@@ -508,13 +500,7 @@ class DataController:
                 # opaque "SVD did not converge".
                 #
                 # Report what was lost instead of dropping it silently.
-                numeric = df.apply(pd.to_numeric, errors="coerce")
-                data = numeric.to_numpy(dtype=float)
-                fully_text = [
-                    col_labels[i]
-                    for i in range(numeric.shape[1])
-                    if numeric.shape[0] > 0 and numeric.iloc[:, i].isna().all()
-                ]
+                data, fully_text = coerce_numeric_frame(df)
                 if fully_text:
                     self._logger.warning(
                         "Loaded %d column(s) that contain no numbers and are now empty: %s. "
@@ -714,8 +700,19 @@ class DataController:
                 f"export_csv called with filepath={filepath}, data dimensions={matrix.n_samples}x{matrix.n_variables}"
             )
 
+            # Validate the delimiter before touching the filesystem. The old
+            # code opened the destination in "w" mode first, so an invalid
+            # delimiter truncated an existing export to zero bytes and only
+            # then reported the error.
+            if not isinstance(delimiter, str) or len(delimiter) != 1:
+                raise FileOperationError(f"Delimiter must be a single character, got {delimiter!r}")
+
+            # Write to a sibling temp file and rename it into place: a failure
+            # half-way through now leaves the previous file intact instead of
+            # leaving a truncated one.
+            temp_path = f"{filepath}.tmp"
             try:
-                with open(filepath, "w", newline="", encoding="utf-8") as f:
+                with open(temp_path, "w", newline="", encoding="utf-8") as f:
                     writer = csv.writer(f, delimiter=delimiter)
 
                     # Hoist label/data accessors out of the loop: ``matrix.data``
@@ -745,11 +742,17 @@ class DataController:
                             row = raw[i].tolist()
                         writer.writerow(row)
 
+                os.replace(temp_path, filepath)
                 self._state.mark_saved(filepath)
                 self._logger.info(f"CSV exported successfully to '{filepath}'")
 
             except Exception as e:
                 self._logger.error(f"Failed to export CSV to '{filepath}': {e!s}")
+                # Drop the partial temp file; the destination was never opened.
+                try:
+                    os.remove(temp_path)
+                except OSError:
+                    pass
                 raise FileOperationError(f"Failed to export CSV: {e!s}")
 
     def export_numpy(self) -> npt.NDArray:

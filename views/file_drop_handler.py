@@ -123,16 +123,47 @@ class FileDropHandler(QObject):
             return None
 
     def _parse_csv(self, file_path: str) -> dict:
-        """Parse a CSV file."""
-        import pandas as pd
+        """Parse a CSV file the same way the menu import does.
 
-        df = pd.read_csv(file_path)
-        return {
-            "type": "matrix",
-            "data": df.values,
-            "row_labels": df.index.tolist() if df.index.name else None,
-            "col_labels": df.columns.tolist(),
-        }
+        ``pd.read_csv`` with default UTF-8 decoding raises on the CP936 files
+        Chinese-locale Excel writes, and ``df.values`` stays ``object`` dtype as
+        soon as one column is text.  Both problems surfaced only later: the
+        encoding error as a bare "failed to load", the object array as a
+        ``ValueError`` inside a Qt slot, which PyQt turns into an abort instead
+        of a traceback.  Reusing ``utils.csv_io`` keeps this entry point, the
+        import dialog and the menu import on one contract.
+        """
+
+        from utils.csv_io import read_csv_with_fallback
+
+        df, _encoding = read_csv_with_fallback(file_path, header=0, index_col=False, low_memory=False)
+        return self._frame_to_matrix(df, source=file_path)
+
+    def _frame_to_matrix(self, df, *, source: str) -> dict:
+        """Turn a raw frame into the matrix dict the drop handler returns.
+
+        Shared by the CSV and Excel paths so a text identifier column, and a
+        column that holds no numbers at all, are handled the same way whichever
+        file type arrives.
+        """
+
+        from utils.csv_io import coerce_numeric_frame, detect_label_column
+
+        row_labels = None
+        if detect_label_column(df):
+            row_labels = df.iloc[:, 0].astype(str).tolist()
+            df = df.iloc[:, 1:]
+        if df.shape[1] == 0:
+            raise ValueError("File contains only a label column; no numeric variables to load")
+        col_labels = df.columns.astype(str).tolist()
+        data, text_columns = coerce_numeric_frame(df)
+        if text_columns:
+            self._logger.warning(
+                "Dropped file %s has column(s) with no numbers (now empty): %s",
+                source,
+                ", ".join(text_columns),
+            )
+        return {"type": "matrix", "data": data, "row_labels": row_labels, "col_labels": col_labels}
 
     def _parse_excel(self, file_path: str) -> dict:
         """Parse an Excel file."""
@@ -144,11 +175,7 @@ class FileDropHandler(QObject):
 
         for sheet_name in xl.sheet_names:
             df = pd.read_excel(file_path, sheet_name=sheet_name)
-            sheets[sheet_name] = {
-                "data": df.values,
-                "row_labels": df.index.tolist() if df.index.name else None,
-                "col_labels": df.columns.tolist(),
-            }
+            sheets[sheet_name] = self._frame_to_matrix(df, source=f"{file_path}#{sheet_name}")
 
         if len(sheets) == 1:
             # Single sheet, return just that data
