@@ -305,6 +305,7 @@ TRANSLATIONS = {
     "No File": "No File",
     "Please select a file to import.": "Please select a file to import.",
     "Failed to import data:\n{0}": "Failed to import data:\n{0}",
+    "These columns hold no numbers: {0}. Tick 'first column contains row labels' or check the column delimiter.": "These columns hold no numbers: {0}. Tick 'first column contains row labels' or check the column delimiter.",
     # =========================================================================
     # Help Text - titles and explanations only (NOT formulas)
     # =========================================================================

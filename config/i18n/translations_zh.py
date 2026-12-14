@@ -278,6 +278,7 @@ TRANSLATIONS = {
     "No File": "未选择文件",
     "Please select a file to import.": "请选择要导入的文件。",
     "Failed to import data:\n{0}": "导入数据失败:\n{0}",
+    "These columns hold no numbers: {0}. Tick 'first column contains row labels' or check the column delimiter.": "以下列不包含数值：{0}。请勾选“第一列包含行标签”，或检查列分隔符。",
     # ============================================================
     # Help Text (titles/explanations only, NOT formulas)
     # ============================================================
