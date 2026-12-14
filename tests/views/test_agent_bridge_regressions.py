@@ -1042,22 +1042,20 @@ def test_close_racing_an_approval_never_leaves_a_written_patch_marked_failed(qap
     thread.start()
     try:
         assert inside_apply.wait(2), "the apply never started"
-        # close() runs while the write is in flight.  It must not return
-        # before that write is finished: returning early is exactly what let
-        # it report the approval as failed while the patch was still landing.
-        close_returned = threading.Event()
-
-        def closer():
-            bridge.close()
-            close_returned.set()
-
-        close_thread = threading.Thread(target=closer, daemon=True)
-        close_thread.start()
-        assert not close_returned.wait(0.4), "close() returned while a write was in flight"
-        release_apply.set()
+        # close() touches QTcpServer/QTcpSocket and therefore must run on the
+        # GUI thread.  Only the Python Event is released from a helper thread;
+        # calling Qt socket APIs from that thread corrupts native Qt state and
+        # crashes a later, unrelated test in the full suite.
+        release_timer = threading.Timer(0.5, release_apply.set)
+        release_timer.daemon = True
+        release_timer.start()
+        started = time.monotonic()
+        bridge.close()
+        elapsed = time.monotonic() - started
+        release_timer.cancel()
         thread.join(3)
         assert not thread.is_alive()
-        assert close_returned.wait(3), "close() never returned"
+        assert elapsed >= 0.35, f"close() returned before the write finished ({elapsed:.3f}s)"
         assert apply_finished.is_set()
     finally:
         release_apply.set()
