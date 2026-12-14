@@ -1071,3 +1071,89 @@ def test_close_racing_an_approval_never_leaves_a_written_patch_marked_failed(qap
     stored = bridge._approvals["approval-1"]
     assert stored["status"] == "applied"
     assert "error" not in stored
+
+
+def test_a_failed_patch_write_keeps_its_own_error_through_close(qapp, tmp_path, monkeypatch):
+    """A write that failed must not be relabelled "bridge_closed" later.
+
+    close() marks in-flight approvals as failed with a retryable
+    ``bridge_closed``. When the write itself had failed, that replaced the real
+    error, so the user was told to retry an approval that would fail the same
+    way.
+    """
+
+    matrix = DataMatrix([[1.0]], col_labels=["x"])
+    root = tmp_path / "failed-write"
+    ProjectStore(root).create(name="failed-write", matrix=matrix)
+    bridge = AgentBridgeServer(lambda: (matrix, {}))
+    bridge.start()
+    bridge.bind_project(root)
+
+    def failing_apply(*args, **kwargs):
+        raise RuntimeError("disk on fire")
+
+    monkeypatch.setattr(PatchService, "apply", staticmethod(failing_apply))
+    monkeypatch.setattr(bridge, "_approval_content_error", lambda approval: None)
+    prepared = {
+        "patch_id": "agent_001",
+        "action": "apply",
+        "status": "in_progress",
+        "project_root": str(root),
+        "patch_hash": "0" * 64,
+        "gui_state_hash": bridge._gui_state_digest(matrix, {}),
+    }
+    bridge._approvals["approval-1"] = dict(prepared)
+    try:
+        outcome = bridge._execute_approval_work("approval-1", prepared, True)
+        stored = bridge._approvals["approval-1"]
+        bridge.close()
+    finally:
+        bridge.close()
+
+    assert outcome["approval"]["status"] == "failed"
+    assert stored["status"] == "failed"
+    # close() must not have overwritten the real error.
+    assert stored["error"]["code"] != "bridge_closed"
+
+
+def test_close_does_not_hang_forever_on_a_stuck_write(qapp, tmp_path, monkeypatch):
+    """The GUI closes the Bridge while the user quits, so close() has a budget."""
+
+    matrix = DataMatrix([[1.0]], col_labels=["x"])
+    root = tmp_path / "stuck-write"
+    ProjectStore(root).create(name="stuck-write", matrix=matrix)
+    bridge = AgentBridgeServer(lambda: (matrix, {}))
+    bridge.start()
+    bridge.bind_project(root)
+    monkeypatch.setattr(bridge, "_SIDE_EFFECT_CLOSE_WAIT_S", 0.2)
+    inside = threading.Event()
+    release = threading.Event()
+
+    def stuck_apply(*args, **kwargs):
+        inside.set()
+        release.wait(5)
+        return {"patched": True}
+
+    monkeypatch.setattr(PatchService, "apply", staticmethod(stuck_apply))
+    monkeypatch.setattr(bridge, "_approval_content_error", lambda approval: None)
+    prepared = {
+        "patch_id": "agent_001",
+        "action": "apply",
+        "status": "in_progress",
+        "project_root": str(root),
+        "patch_hash": "0" * 64,
+        "gui_state_hash": bridge._gui_state_digest(matrix, {}),
+    }
+    bridge._approvals["approval-1"] = dict(prepared)
+    thread = threading.Thread(target=lambda: bridge._execute_approval_work("approval-1", prepared, True), daemon=True)
+    thread.start()
+    try:
+        assert inside.wait(2)
+        started = time.monotonic()
+        bridge.close()
+        elapsed = time.monotonic() - started
+        assert elapsed < 3.0, f"close() blocked for {elapsed:.2f}s"
+    finally:
+        release.set()
+        thread.join(3)
+        bridge.close()

@@ -109,6 +109,10 @@ class AgentBridgeServer(QObject):
     approval_requested = pyqtSignal(str, dict)
     project_updated = pyqtSignal(object, dict)
 
+    #: How long close() waits for a patch write that is already running. The GUI
+    #: closes the Bridge while the user quits, so this wait has a ceiling.
+    _SIDE_EFFECT_CLOSE_WAIT_S = 2.0
+
     def __init__(
         self,
         project_provider: Callable[[], tuple[DataMatrix | None, dict[str, Any]]],
@@ -151,6 +155,10 @@ class AgentBridgeServer(QObject):
         # step with respect to close(): otherwise close() could land between
         # them, mark the approval failed, and leave the patch written anyway.
         self._approval_side_effect_lock = threading.Lock()
+        # Approvals whose side effect is running right now. close() must not
+        # mark these as failed: their write may still land, and claiming
+        # otherwise is the state-versus-fact mismatch this path is about.
+        self._approvals_being_written: set[str] = set()
         self._lock = threading.RLock()
         self._closed = False
         self._generation = 0
@@ -179,14 +187,21 @@ class AgentBridgeServer(QObject):
             return not self._closed and generation == self._generation
 
     def _fail_in_progress_approvals(self) -> None:
-        for approval in self._approvals.values():
-            if approval["status"] == "in_progress":
-                approval["status"] = "failed"
-                approval["error"] = AgentError(
-                    "bridge_closed",
-                    "GUI Bridge closed before the approval completed",
-                    {"retryable": True},
-                ).to_dict()
+        for approval_id, approval in self._approvals.items():
+            if approval["status"] != "in_progress":
+                continue
+            if approval_id in self._approvals_being_written:
+                # This approval is writing right now. Marking it failed would
+                # claim that nothing happened while its patch lands on disk.
+                # Leave it alone; the worker publishes the real status when
+                # the write finishes.
+                continue
+            approval["status"] = "failed"
+            approval["error"] = AgentError(
+                "bridge_closed",
+                "GUI Bridge closed before the approval completed",
+                {"retryable": True},
+            ).to_dict()
 
     def _approval_side_effect_cancelled(self) -> dict[str, Any] | None:
         """Return an error when an approval must not touch the project any more.
@@ -1141,6 +1156,7 @@ class AgentBridgeServer(QObject):
         # the patch still landed on disk -- the caller would hold "failed" while
         # the journal said "applied", and a retry would apply it twice.
         with self._approval_side_effect_lock:
+            self._approvals_being_written.add(approval_id)
             cancelled = self._approval_side_effect_cancelled()
             if cancelled is not None:
                 # ``close()`` has already told the caller this approval failed
@@ -1150,6 +1166,7 @@ class AgentBridgeServer(QObject):
                 # written.
                 approval["status"] = "failed"
                 approval["error"] = cancelled
+                self._approvals_being_written.discard(approval_id)
                 audit_error = self._write_audit(
                     project_root,
                     "patch_approval",
@@ -1191,12 +1208,17 @@ class AgentBridgeServer(QObject):
                 )
                 if audit_error is not None:
                     approval["audit_error"] = audit_error
+                # The write failed: publish that, or a later close() would
+                # overwrite the real error with a retryable "bridge_closed".
+                self._commit_approval_status(approval_id, approval["status"], approval.get("error"))
+                self._approvals_being_written.discard(approval_id)
                 return {"approval": approval}
             # The write is done: publish the status before releasing the
             # side-effect lock, so a close() that arrives right now sees
             # "applied" instead of "in_progress" and does not overwrite it
             # with a failure.
             self._commit_approval_status(approval_id, approval["status"], approval.get("error"))
+            self._approvals_being_written.discard(approval_id)
         approval["result"] = result
         audit_error = self._write_audit(
             project_root,
@@ -1314,8 +1336,16 @@ class AgentBridgeServer(QObject):
         # Same lock order as the approval worker (side-effect lock, then
         # ``_lock``): close() waits for an in-flight apply to finish, so the
         # approval it marks as failed is one that really did not write.
-        with self._approval_side_effect_lock:
+        # Wait for an in-flight patch write, but only for a bounded time: the
+        # GUI calls close() while the user is quitting, and a slow write must
+        # not freeze the window. If the wait times out, the approval keeps its
+        # real status instead of being reported as failed.
+        acquired = self._approval_side_effect_lock.acquire(timeout=self._SIDE_EFFECT_CLOSE_WAIT_S)
+        try:
             return self._close_locked(timeout_ms)
+        finally:
+            if acquired:
+                self._approval_side_effect_lock.release()
 
     def _close_locked(self, timeout_ms: int) -> bool:
         with self._lock:
