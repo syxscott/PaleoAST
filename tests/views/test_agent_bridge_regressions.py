@@ -434,7 +434,11 @@ def test_close_with_timeout_is_bounded(qapp):
         drained = bridge.close(timeout_ms=50)
         elapsed = time.monotonic() - started
         assert drained is False
-        assert elapsed < 0.20, f"bounded close blocked for {elapsed:.3f}s"
+        # The worker is blocked for 3 s, so returning at all proves close did
+        # not join it. The 50 ms wait is a lower bound, not a scheduling
+        # guarantee: a loaded macOS runner measured 206 ms. Keep a wide ceiling
+        # that still catches an accidental unbounded join.
+        assert elapsed < 0.50, f"bounded close blocked for {elapsed:.3f}s"
         release.set()
         future.result(timeout=2)
         assert bridge.close(timeout_ms=1000) is True
