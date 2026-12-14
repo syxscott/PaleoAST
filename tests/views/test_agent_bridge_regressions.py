@@ -83,6 +83,64 @@ def _run_child(script):
     )
 
 
+def _run_child_after_marker(script: str, marker: str = "closed"):
+    """Run a child and time only from its marker line to process exit.
+
+    Timing the whole subprocess mixes interpreter startup and imports into the
+    result; on a loaded macOS runner those vary by more than a second. The child
+    prints its own monotonic timestamp with the marker, so reader-thread
+    scheduling cannot move the start point.
+    """
+
+    process = subprocess.Popen(
+        [sys.executable, "-c", script],
+        cwd=ROOT,
+        env=_child_env(),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+    )
+    stdout_lines: list[str] = []
+    stderr_lines: list[str] = []
+    marker_at: list[float] = []
+
+    def read_stdout() -> None:
+        assert process.stdout is not None
+        for line in process.stdout:
+            stdout_lines.append(line)
+            stripped = line.strip()
+            if stripped.startswith(marker + " "):
+                try:
+                    marker_at.append(float(stripped[len(marker) + 1 :]))
+                except ValueError:
+                    pass
+
+    def read_stderr() -> None:
+        assert process.stderr is not None
+        stderr_lines.extend(process.stderr.readlines())
+
+    stdout_thread = threading.Thread(target=read_stdout, daemon=True)
+    stderr_thread = threading.Thread(target=read_stderr, daemon=True)
+    stdout_thread.start()
+    stderr_thread.start()
+    try:
+        process.wait(timeout=15)
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=5)
+        stdout_thread.join(timeout=5)
+        stderr_thread.join(timeout=5)
+    exited_at = time.monotonic()
+    return {
+        "returncode": process.returncode,
+        "stdout": "".join(stdout_lines),
+        "stderr": "".join(stderr_lines),
+        "marker_to_exit": None if not marker_at else max(0.0, exited_at - marker_at[0]),
+    }
+
+
 def test_queued_approval_after_bridge_deletion_does_not_crash(qapp):
     script = r"""
 from collections import deque
@@ -541,6 +599,7 @@ def test_close_timeout_does_not_wait_for_slow_gui_state_hash(qapp):
 
 def test_bridge_worker_does_not_keep_process_alive_after_close(qapp):
     baseline_script = r"""
+import time
 from PyQt6.QtWidgets import QApplication
 from views.agent_bridge import AgentBridgeServer
 
@@ -548,7 +607,7 @@ app = QApplication([])
 bridge = AgentBridgeServer(lambda: (None, {}))
 bridge.start()
 bridge.close()
-print("closed", flush=True)
+print(f"closed {time.monotonic()}", flush=True)
 """
     script = r"""
 import threading
@@ -570,20 +629,21 @@ def slow_work():
 bridge._executor.submit(slow_work)
 assert entered.wait(1)
 bridge.close()
-print("closed", flush=True)
+print(f"closed {time.monotonic()}", flush=True)
 """
-    baseline_started = time.monotonic()
-    baseline = _run_child(baseline_script)
-    baseline_elapsed = time.monotonic() - baseline_started
-    started = time.monotonic()
-    result = _run_child(script)
-    elapsed = time.monotonic() - started
-    assert baseline.returncode == 0, os.linesep.join([baseline.stdout, baseline.stderr])
-    assert result.returncode == 0, os.linesep.join([result.stdout, result.stderr])
-    assert "closed" in result.stdout
-    assert elapsed < baseline_elapsed + 0.75, (
-        f"slow worker added {elapsed - baseline_elapsed:.3f}s to process exit "
-        f"(baseline {baseline_elapsed:.3f}s, slow {elapsed:.3f}s)"
+    baseline = _run_child_after_marker(baseline_script)
+    result = _run_child_after_marker(script)
+    assert baseline["returncode"] == 0, os.linesep.join([baseline["stdout"], baseline["stderr"]])
+    assert result["returncode"] == 0, os.linesep.join([result["stdout"], result["stderr"]])
+    assert "closed" in result["stdout"]
+    assert baseline["marker_to_exit"] is not None
+    assert result["marker_to_exit"] is not None
+    # The worker sleeps for 3 s. A daemon thread must not delay process exit
+    # after close(); measuring from the marker excludes interpreter startup and
+    # import noise, which on macOS CI can vary by more than a second.
+    assert result["marker_to_exit"] < baseline["marker_to_exit"] + 0.75, (
+        f"slow worker added {result['marker_to_exit'] - baseline['marker_to_exit']:.3f}s to process exit "
+        f"(baseline {baseline['marker_to_exit']:.3f}s, slow {result['marker_to_exit']:.3f}s)"
     )
 
 
