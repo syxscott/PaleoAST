@@ -38,8 +38,12 @@ above is satisfied.
 2. **Replace the placeholder URL.** Set the `remotes[0].url` value in
    `server.json` to the real public HTTPS URL, and bump `version` together with
    `pyproject.toml`.
-3. **Install the publisher CLI** per the official docs
-   (`npm install -g @modelcontextprotocol/publisher`).
+3. **Install the publisher CLI.** The official `mcp-publisher` CLI is
+   distributed as a Homebrew formula and as prebuilt binaries on the
+   [registry GitHub releases](https://github.com/modelcontextprotocol/registry/releases)
+   page (there is no npm package). On macOS/Linux: `brew install mcp-publisher`.
+   Otherwise download the matching archive for your platform from the releases
+   page, or build it from source with `make publisher`.
 4. **Sign in.** `mcp-publisher login` and authenticate with GitHub, DNS, or
    HTTP ownership verification.
 5. **Publish.** `mcp-publisher publish` from the directory containing
@@ -73,7 +77,7 @@ so the server name and the remote URL belong to the same publisher.
 
 ## MCPB assessment (deferred)
 
-The [MCP Bundle (MCPB)](https://github.com/modelcontextprotocol/python-sdk)
+The [MCP Bundle (MCPB)](https://github.com/modelcontextprotocol/mcpb)
 format packages a server together with a portable runtime so a host can run it
 without a preinstalled interpreter. PaleoAST is **not** a candidate for MCPB at
 this time, and this is a deliberate deferral rather than an oversight:

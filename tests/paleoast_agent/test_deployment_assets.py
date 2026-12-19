@@ -601,6 +601,32 @@ def test_dockerfile_agent_omits_qt_and_xcb_packages() -> None:
     assert 'ENTRYPOINT ["paleoast-agent-mcp"]' in dockerfile
     assert "EXPOSE 8000" in dockerfile
     assert "/healthz" in dockerfile
+    assert '"scikit-learn>=1.7.2"' in dockerfile, "slim image must ship scikit-learn for kmeans/lda"
+    assert '"statsmodels>=0.15.0"' in dockerfile, "slim image must ship statsmodels for the analysis plugins"
+
+
+def _dockerfile_agent_requirements() -> set[str]:
+    """Package names installed by deploy/Dockerfile.agent's pip install block."""
+    dockerfile = _read("deploy/Dockerfile.agent")
+
+    requirements = re.findall(r'^\s*"([^"]+)"', dockerfile, re.MULTILINE)
+    names = set()
+    for requirement in requirements:
+        match = re.match(r"[A-Za-z0-9._-]+", requirement)
+        if match is not None:
+            names.add(match.group(0).lower())
+    return names
+
+
+def test_dockerfile_agent_dependency_list_covers_analysis_stack() -> None:
+    # Regression guard: the slim image advertises kmeans/kmeans_elbow/lda, which
+    # need scikit-learn, and other analyses need statsmodels. If the pip list
+    # drops either package the container fails at analysis_run time while
+    # catalog_list still advertises the tools.
+    requirements = _dockerfile_agent_requirements()
+
+    assert {"numpy", "scipy", "matplotlib", "scikit-learn", "statsmodels"} <= requirements
+    assert {"mcp", "pyjwt"} <= requirements
 
 
 def test_compose_declares_the_slim_agent_service() -> None:

@@ -16,13 +16,16 @@ COPY . .
 
 # The base extra pulls the desktop toolkit, whose wheels need system libraries
 # this image deliberately does not ship, so the package is installed with
-# --no-deps and only the runtime dependencies the MCP server actually imports
-# are added. Keep this list in sync with the imports under paleoast_agent/.
+# --no-deps and only the runtime dependencies the MCP server and its analysis
+# plugins need are added. Keep this list in sync with paleoast_agent/ and the
+# analysis plugins under plugins/ and stats/.
 RUN python -m pip install --no-cache-dir --no-deps ".[agent]" \
     && python -m pip install --no-cache-dir \
         "numpy>=1.26.4" \
         "scipy>=1.15.3" \
         "matplotlib>=3.10.9" \
+        "scikit-learn>=1.7.2" \
+        "statsmodels>=0.15.0" \
         "mcp>=1.26,<2" \
         "PyJWT[crypto]>=2.10,<3" \
     && groupadd --gid 10001 paleoast \

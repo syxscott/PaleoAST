@@ -66,7 +66,6 @@ services:
     environment:
       PALEOAST_MCP_TOKEN: "${PALEOAST_MCP_TOKEN:?Set PALEOAST_MCP_TOKEN to a non-empty bearer token}"
       MPLBACKEND: Agg
-      QT_QPA_PLATFORM: offscreen
     volumes:
       - "${PALEOAST_PROJECT_ROOT:?Set PALEOAST_PROJECT_ROOT to the host project directory}:/projects/default"
     command:

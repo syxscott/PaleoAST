@@ -124,7 +124,14 @@ def main(argv: list[str] | None = None) -> int:
         base,
     ]
 
-    started = subprocess.run(run_command, capture_output=True, text=True, check=False)
+    try:
+        started = subprocess.run(run_command, capture_output=True, text=True, check=False)
+    except FileNotFoundError:
+        print(
+            f"docker executable not found: {args.docker!r}; install Docker or pass --docker.",
+            file=sys.stderr,
+        )
+        return 1
     if started.returncode != 0:
         print(f"failed to start container: {started.stderr.strip()}", file=sys.stderr)
         return 1
