@@ -175,8 +175,21 @@ def print_config(client: str, project_root: Path | str, *, command: list[str] | 
     return dumps_canonical({"mcpServers": {SERVER_NAME: entry}}) + "\n"
 
 
-def _check(name: str, ok: bool, detail: str, *, critical: bool = True) -> dict[str, Any]:
-    return {"name": name, "ok": bool(ok), "detail": detail, "critical": critical}
+def _check(
+    name: str,
+    ok: bool,
+    detail: str,
+    *,
+    critical: bool = True,
+    readiness: bool = False,
+) -> dict[str, Any]:
+    return {
+        "name": name,
+        "ok": bool(ok),
+        "detail": detail,
+        "critical": critical,
+        "readiness": readiness,
+    }
 
 
 def _config_has_entry(client: str, path: Path) -> bool:
@@ -196,9 +209,10 @@ def _command_available(argv: list[str]) -> bool:
     """True when argv names an executable or an importable module."""
 
     try:
+        executable = Path(str(argv[0])).is_file() or shutil.which(str(argv[0])) is not None
         if len(argv) >= 3 and argv[1] == "-m":
-            return importlib.util.find_spec(str(argv[2])) is not None
-        return Path(str(argv[0])).is_file() or shutil.which(str(argv[0])) is not None
+            return executable and importlib.util.find_spec(str(argv[2])) is not None
+        return executable
     except (ImportError, ModuleNotFoundError, OSError, ValueError):
         return False
 
@@ -279,6 +293,14 @@ def verify_client(
         )
     except AgentError as exc:
         return _verify_error(exc.code, exc.message)
+    except ModuleNotFoundError as exc:
+        missing = exc.name or ""
+        if missing == "mcp" or missing.startswith("mcp."):
+            return _verify_error(
+                "mcp_not_installed",
+                f"MCP support is not installed (missing module: {missing})",
+            )
+        return _verify_error("verify_failed", f"ModuleNotFoundError: {missing or type(exc).__name__}")
     except Exception as exc:
         return _verify_error("verify_failed", f"{type(exc).__name__}: {exc}")
 
@@ -346,7 +368,12 @@ def _loopback(host: str) -> bool:
 
 
 def _bridge_check(root: Path, verify: bool) -> dict[str, Any]:
-    """Report whether the GUI Bridge is bound to this project."""
+    """Report whether the GUI Bridge is bound to this project.
+
+    Every result is marked ``readiness=True``: it describes whether a running
+    GUI is bound to the project, not whether the on-disk configuration is
+    valid, so ``doctor --strict`` ignores it.
+    """
 
     bridge_path = root / "agent-bridge.json"
     if not bridge_path.is_file():
@@ -355,6 +382,7 @@ def _bridge_check(root: Path, verify: bool) -> dict[str, Any]:
             False,
             f"GUI Bridge is not bound: {bridge_path} is missing",
             critical=False,
+            readiness=True,
         )
     try:
         config = loads_strict(bridge_path.read_text(encoding="utf-8"))
@@ -366,6 +394,7 @@ def _bridge_check(root: Path, verify: bool) -> dict[str, Any]:
             False,
             "not bound: GUI Bridge connection file is not a JSON object",
             critical=False,
+            readiness=True,
         )
     host = config.get("host")
     if not isinstance(host, str) or not _loopback(host):
@@ -374,10 +403,11 @@ def _bridge_check(root: Path, verify: bool) -> dict[str, Any]:
             False,
             "not bound: GUI Bridge host is not a loopback address",
             critical=False,
+            readiness=True,
         )
     token = config.get("token")
     if not isinstance(token, str) or not token.strip():
-        return _check("bridge", False, "GUI Bridge token is empty", critical=False)
+        return _check("bridge", False, "GUI Bridge token is empty", critical=False, readiness=True)
     configured = config.get("project_root")
     try:
         resolved = Path(str(configured)).resolve() if isinstance(configured, str) and configured else None
@@ -389,21 +419,23 @@ def _bridge_check(root: Path, verify: bool) -> dict[str, Any]:
             False,
             f"not bound: GUI Bridge project_root does not match {root}",
             critical=False,
+            readiness=True,
         )
     if verify:
         try:
             BridgeClient(root).request("project_inspect", {})
         except AgentError as exc:
-            return _check("bridge", False, f"{exc.code}: {exc.message}", critical=False)
+            return _check("bridge", False, f"{exc.code}: {exc.message}", critical=False, readiness=True)
         except Exception as exc:
             return _check(
                 "bridge",
                 False,
                 f"bridge_unavailable: {type(exc).__name__}: {exc}",
                 critical=False,
+                readiness=True,
             )
     port = config.get("port")
-    return _check("bridge", True, f"GUI Bridge bound at {host}:{port}", critical=False)
+    return _check("bridge", True, f"GUI Bridge bound at {host}:{port}", critical=False, readiness=True)
 
 
 def doctor(

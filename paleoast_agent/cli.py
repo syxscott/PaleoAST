@@ -203,7 +203,7 @@ def build_parser() -> argparse.ArgumentParser:
     doctor_parser = subparsers.add_parser("doctor", help="Check the Agent/MCP installation and client configs")
     doctor_parser.add_argument("--project", type=Path, help="Optional project root to validate")
     doctor_parser.add_argument("--client", action="append", choices=CLIENT_IDS, help="Limit client checks")
-    doctor_parser.add_argument("--strict", action="store_true", help="Exit non-zero when a non-critical check fails")
+    doctor_parser.add_argument("--strict", action="store_true", help="Exit non-zero when a configuration check fails")
     doctor_parser.add_argument("--verify", action="store_true", help="Perform live MCP and Bridge checks")
 
     verify_client_parser = subparsers.add_parser(
@@ -434,8 +434,8 @@ def main(argv: list[str] | None = None) -> int:
             )
         if (
             args.command == "doctor"
-            and getattr(args, "strict", False)
-            and not all(item.get("ok", False) for item in result.get("checks", []))
+            and args.strict
+            and not all(item.get("ok", False) for item in result.get("checks", []) if not item.get("readiness", False))
         ):
             print(json.dumps(result, ensure_ascii=False, sort_keys=True, allow_nan=False))
             return 1

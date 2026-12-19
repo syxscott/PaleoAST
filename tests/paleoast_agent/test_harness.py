@@ -190,6 +190,8 @@ def test_doctor_reports_missing_bridge(project: Path, home: Path) -> None:
 
 @contextmanager
 def _bound_not_listening() -> Iterator[int]:
+    # Keep the socket bound (but not listening) for the whole with-block so the
+    # port cannot be handed to another process while doctor connects to it.
     sock = socket.socket()
     try:
         sock.bind(("127.0.0.1", 0))
@@ -256,3 +258,43 @@ def test_doctor_verify_fake_bridge(project: Path, home: Path) -> None:
         assert checks["bridge"]["ok"] is True
     finally:
         thread.join(timeout=10)
+
+
+def test_doctor_strict_returns_zero_when_bridge_unbound(
+    project: Path, home: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from paleoast_agent.cli import main
+
+    # Configure the only client we check so no configuration check fails and
+    # the unbound bridge is the only failing (readiness) check.
+    harness.install("claude-code", project)
+    assert main(["doctor", "--strict", "--client", "claude-code", "--project", str(project)]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    checks = {item["name"]: item for item in payload["checks"]}
+    assert checks["bridge"]["ok"] is False
+    assert checks["bridge"]["readiness"] is True
+
+
+def test_doctor_verify_strict_still_reports_bridge(
+    project: Path, home: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from paleoast_agent.cli import main
+
+    harness.install("claude-code", project)
+    with _bound_not_listening() as port:
+        bridge = {
+            "host": "127.0.0.1",
+            "port": port,
+            "token": "test-token",
+            "project_root": str(project.resolve()),
+        }
+        (project / "agent-bridge.json").write_text(json.dumps(bridge), encoding="utf-8")
+        rc = main(["doctor", "--verify", "--strict", "--client", "claude-code", "--project", str(project)])
+    out = capsys.readouterr().out
+    payload = json.loads(out[out.find("{") :])
+    checks = {item["name"]: item for item in payload["checks"]}
+    assert "bridge" in checks
+    assert checks["bridge"]["readiness"] is True
+    assert checks["bridge"]["ok"] is False
+    assert "bridge_unavailable" in checks["bridge"]["detail"]
+    assert rc == 0
