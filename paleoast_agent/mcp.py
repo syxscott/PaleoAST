@@ -763,11 +763,12 @@ def build_server(
     @audited("data_summary")
     def data_summary() -> DataSummary:
         """Return project shape plus metadata counts without returning raw matrix values."""
-        project = ProjectStore(resolve_project()).load()
+        store = ProjectStore(resolve_project())
+        project = store.load()
         return cast(
             DataSummary,
             {
-                **ProjectStore(resolve_project()).summary(),
+                **store.summary(project),
                 "metadata_keys": sorted(project.matrix.metadata),
                 "specimen_metadata_count": sum(bool(metadata) for metadata in project.matrix.specimen_metadata),
                 "column_metadata_count": project.matrix.n_variables,

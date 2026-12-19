@@ -358,3 +358,35 @@ def test_load_results_does_not_need_the_matrix(tmp_path):
     (root / "data" / "matrix.json").write_text("not json", encoding="utf-8")
 
     assert store.load_results() == {"k": {"n": 1}}
+
+
+def test_iter_results_matches_load_results(tmp_path):
+    root = tmp_path / "iter-results"
+    store = ProjectStore(root)
+    store.create(name="iter-results", matrix=make_matrix())
+    store.write_json_at(
+        "results/gui_cache.json", {"format": "paleoast_gui_result_v1", "cache_key": "k", "value": {"n": 1}}
+    )
+    store.write_json_at("results/run_001.json", {"run_id": "run_001", "status": "succeeded"})
+
+    assert store.load_results() == dict(store.iter_results())
+    assert [key for key, _ in store.iter_results()] == ["k", "run_001"]
+
+
+def test_summary_accepts_loaded_project_without_reloading(tmp_path, monkeypatch):
+    root = tmp_path / "summary-project"
+    store = ProjectStore(root)
+    project = store.create(name="summary-project", matrix=make_matrix())
+    calls = []
+    original = ProjectStore.load
+
+    def counting(self):
+        calls.append(1)
+        return original(self)
+
+    monkeypatch.setattr(ProjectStore, "load", counting)
+
+    summary = store.summary(project)
+
+    assert calls == []
+    assert summary["name"] == "summary-project"

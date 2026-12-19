@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 import shutil
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -275,29 +275,31 @@ class ProjectStore:
         destination = checked_output_path(self.root, relative)
         self.write_json(destination, payload)
 
-    def load_results(self) -> dict[str, Any]:
+    def iter_results(self) -> Iterator[tuple[str, Any]]:
         # The matrix is not needed to restore results, and decoding it here
         # meant every caller that also wanted the matrix (the GUI Bridge does
         # both, one after the other) built the whole thing twice.
         base, _manifest = self.load_manifest()
-        checked_output_path(base, "results")
-        restored: dict[str, Any] = {}
-        for path in sorted((base / "results").glob("*.json")):
-            relative = path.relative_to(base)
+        results_root = checked_output_path(base, "results")
+        for path in sorted(results_root.glob("*.json")):
+            relative = Path("results") / path.name
             checked_output_path(base, relative)
             payload = loads_strict(path.read_text(encoding="utf-8"))
             if isinstance(payload, dict) and payload.get("format") == GUI_RESULT_FORMAT:
                 cache_key = payload.get("cache_key")
                 if not isinstance(cache_key, str) or "value" not in payload:
                     raise AgentError("invalid_project", "Stored GUI result envelope is invalid")
-                restored[cache_key] = payload["value"]
+                yield cache_key, payload["value"]
             else:
                 stem = path.stem
-                restored[stem[4:] if stem.startswith("gui_") else stem] = payload
-        return restored
+                yield (stem[4:] if stem.startswith("gui_") else stem), payload
 
-    def summary(self) -> dict[str, Any]:
-        project = self.load()
+    def load_results(self) -> dict[str, Any]:
+        return dict(self.iter_results())
+
+    def summary(self, project: Project | None = None) -> dict[str, Any]:
+        if project is None:
+            project = self.load()
         return {
             "name": project.manifest["name"],
             "revision": project.manifest["revision"],

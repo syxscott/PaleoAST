@@ -1368,3 +1368,21 @@ def test_wire_link_missing_target_is_error(project_root: Path, sdk_available: No
             assert text_payloads[0]["error"]["code"] == "snapshot_not_found"
 
     asyncio.run(scenario())
+
+
+def test_data_summary_loads_project_once(server, project_root, monkeypatch):
+    from paleoast_agent.project import ProjectStore
+
+    calls = []
+    original = ProjectStore.load
+
+    def counting(self):
+        calls.append(1)
+        return original(self)
+
+    monkeypatch.setattr(ProjectStore, "load", counting)
+
+    summary = call_tool(server, "data_summary")
+
+    assert len(calls) == 1
+    assert summary["name"] == "demo"
