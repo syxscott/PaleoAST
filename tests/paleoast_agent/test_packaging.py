@@ -1,5 +1,7 @@
 import ast
+import glob
 import importlib.util
+import json
 import sys
 import textwrap
 import tomllib
@@ -397,3 +399,149 @@ def test_frozen_mcp_smoke_uses_only_standard_library():
             imports.add(node.module.split(".", 1)[0])
 
     assert not imports & {"mcp", "paleoast_agent"}
+
+
+def _load_script(name: str):
+    path = Path("scripts") / name
+    assert path.is_file(), f"Missing script: {path}"
+    spec = importlib.util.spec_from_file_location(name.removesuffix(".py"), path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _make_harness_tree(root: Path) -> Path:
+    for client in ("claude-code", "codex", "workbuddy", "minimax-code"):
+        skill = root / client / "skills" / "paleoast"
+        skill.mkdir(parents=True)
+        (root / client / "mcp.json").write_text("{}\n", encoding="utf-8")
+        (skill / "SKILL.md").write_text("# skill\n", encoding="utf-8")
+    (root / "README.md").write_text("# harness\n", encoding="utf-8")
+    return root
+
+
+def test_collect_harness_copies_all_templates_and_writes_the_manifest(tmp_path: Path) -> None:
+    collect = _load_script("collect_harness.py")
+    source = _make_harness_tree(tmp_path / "harness")
+    destination = tmp_path / "harness_templates"
+
+    manifest = collect.collect(source, destination)
+
+    assert (destination / "README.md").is_file()
+    for client in collect.CLIENT_IDS:
+        assert (destination / client / "mcp.json").is_file()
+        assert (destination / client / "skills" / "paleoast" / "SKILL.md").is_file()
+    payload = json.loads((destination / collect.MANIFEST_NAME).read_text(encoding="utf-8"))
+    listed = {entry["path"] for entry in payload["files"]}
+    assert "README.md" in listed
+    assert f"{collect.CLIENT_IDS[0]}/mcp.json" in listed
+    assert len(payload["files"]) == len(listed)
+    assert manifest == payload
+
+
+def test_collect_harness_is_idempotent(tmp_path: Path) -> None:
+    collect = _load_script("collect_harness.py")
+    source = _make_harness_tree(tmp_path / "source")
+    destination = tmp_path / "out"
+
+    first = collect.collect(source, destination)
+    second = collect.collect(source, destination)
+
+    assert first == second
+    on_disk = {path.relative_to(destination).as_posix() for path in destination.rglob("*") if path.is_file()}
+    assert on_disk == {entry["path"] for entry in first["files"]} | {collect.MANIFEST_NAME}
+
+
+def test_collect_harness_fails_loudly_when_a_template_is_missing(tmp_path: Path) -> None:
+    collect = _load_script("collect_harness.py")
+    empty = tmp_path / "harness"
+    empty.mkdir()
+
+    with pytest.raises(collect.HarnessTemplateError):
+        collect.collect(empty, tmp_path / "out")
+
+
+def test_committed_harness_templates_match_the_harness_tree() -> None:
+    harness_dir = Path("harness")
+    templates = Path("paleoast_agent") / "harness_templates"
+    assert templates.is_dir()
+    source_files = {path.relative_to(harness_dir).as_posix() for path in harness_dir.rglob("*") if path.is_file()}
+    target_files = {
+        path.relative_to(templates).as_posix()
+        for path in templates.rglob("*")
+        if path.is_file() and path.name not in {"__init__.py", "MANIFEST.json"}
+    }
+    assert source_files == target_files
+    for relative in sorted(source_files):
+        assert (harness_dir / relative).read_bytes() == (templates / relative).read_bytes(), relative
+
+
+def test_render_harness_templates_replaces_the_placeholder(tmp_path: Path) -> None:
+    render = _load_script("render_harness_templates.py")
+    source = Path("harness")
+    project = tmp_path / "exported project"
+    project.mkdir()
+    output = tmp_path / "rendered"
+
+    summary = render.render(source, project, output)
+
+    expected = project.resolve().as_posix()
+    assert summary["files"] > 0
+    assert summary["replaced"] > 0
+    rendered_json = sorted(output.rglob("*.json"))
+    rendered_toml = sorted(output.rglob("*.toml"))
+    assert rendered_json and rendered_toml
+    for path in [*rendered_json, *rendered_toml]:
+        text = path.read_text(encoding="utf-8")
+        assert render.PLACEHOLDER not in text
+        if path.suffix == ".json":
+            json.loads(text)
+        else:
+            tomllib.loads(text)
+    for path in source.rglob("*"):
+        if not path.is_file() or path.suffix not in render.RENDER_SUFFIXES:
+            continue
+        if render.PLACEHOLDER not in path.read_text(encoding="utf-8"):
+            continue
+        assert expected in (output / path.relative_to(source)).read_text(encoding="utf-8"), path
+    assert (output / "minimax-code" / "icon.png").is_file()
+    assert (output / "workbuddy" / "skills" / "paleoast" / "config.yaml").is_file()
+
+
+def test_package_data_ships_harness_templates() -> None:
+    payload = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+    package_data = payload["tool"]["setuptools"]["package-data"]
+    assert "**/*" in package_data["paleoast_agent.harness_templates"]
+    include = payload["tool"]["setuptools"]["packages"]["find"]["include"]
+    assert "paleoast_agent.harness_templates" in include
+    templates = Path("paleoast_agent/harness_templates")
+    assert (templates / "__init__.py").is_file()
+    assert (templates / "README.md").is_file()
+    assert (templates / "MANIFEST.json").is_file()
+    for client in ("claude-code", "codex", "workbuddy", "minimax-code"):
+        assert (templates / client).is_dir(), client
+
+
+def test_package_data_patterns_cover_hidden_template_files() -> None:
+    payload = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+    patterns = payload["tool"]["setuptools"]["package-data"]["paleoast_agent.harness_templates"]
+    base = Path("paleoast_agent/harness_templates")
+    matched = set()
+    for pattern in patterns:
+        for match in glob.glob((base / pattern).as_posix(), recursive=True):
+            path = Path(match)
+            if path.is_file():
+                matched.add(path.relative_to(base).as_posix())
+    on_disk = {path.relative_to(base).as_posix() for path in base.rglob("*") if path.is_file()}
+    # ``**/*`` skips dot-files, so a pattern set that misses them fails here.
+    assert on_disk <= matched
+
+
+def test_harness_templates_are_importable_from_the_package() -> None:
+    from paleoast_agent import harness_templates
+
+    root = harness_templates.template_root()
+    assert (root / "README.md").is_file()
+    assert (root / "MANIFEST.json").is_file()
+    assert (root / "claude-code" / ".mcp.json").is_file()

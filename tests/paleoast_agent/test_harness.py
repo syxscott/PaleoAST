@@ -298,3 +298,76 @@ def test_doctor_verify_strict_still_reports_bridge(
     assert checks["bridge"]["ok"] is False
     assert "bridge_unavailable" in checks["bridge"]["detail"]
     assert rc == 0
+
+
+def _write_client_config(path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"mcpServers": {"paleoast": {"command": "paleoast-agent-mcp"}}}), encoding="utf-8")
+    return path
+
+
+def test_workbuddy_config_path_prefers_codebuddy(home: Path, project: Path) -> None:
+    codebuddy = _write_client_config(home / ".codebuddy" / "mcp.json")
+    _write_client_config(home / ".workbuddy" / "mcp.json")
+    assert harness.config_path("workbuddy", project_root=project) == codebuddy
+
+
+def test_workbuddy_config_path_falls_back_to_workbuddy(home: Path) -> None:
+    workbuddy = _write_client_config(home / ".workbuddy" / "mcp.json")
+    assert not (home / ".codebuddy").exists()
+    assert harness.config_path("workbuddy") == workbuddy
+
+
+def test_workbuddy_install_writes_the_detected_path(home: Path, project: Path) -> None:
+    target = _write_client_config(home / ".workbuddy" / "mcp.json")
+    result = harness.install("workbuddy", project)
+    assert result["path"] == str(target)
+    assert "paleoast" in json.loads(target.read_text(encoding="utf-8"))["mcpServers"]
+
+
+def test_doctor_reports_both_workbuddy_paths(home: Path, project: Path) -> None:
+    codebuddy = _write_client_config(home / ".codebuddy" / "mcp.json")
+    workbuddy = _write_client_config(home / ".workbuddy" / "mcp.json")
+    report = harness.doctor(project, clients=("workbuddy",))
+    check = {item["name"]: item for item in report["checks"]}["client:workbuddy"]
+    assert check["ok"] is True
+    assert str(codebuddy) in check["detail"]
+    assert str(workbuddy) in check["detail"]
+
+
+def test_config_path_override_beats_detection(home: Path, project: Path, tmp_path: Path) -> None:
+    custom = tmp_path / "custom" / "mcp.json"
+    result = harness.install("workbuddy", project, config_path_override=custom)
+    assert result["path"] == str(custom)
+    assert custom.is_file()
+    assert not (home / ".codebuddy" / "mcp.json").exists()
+
+
+def test_doctor_config_path_override(home: Path, project: Path) -> None:
+    custom = _write_client_config(home / "custom-mcp.json")
+    report = harness.doctor(project, clients=("claude-code",), config_path_override=custom)
+    check = {item["name"]: item for item in report["checks"]}["client:claude-code"]
+    assert check["ok"] is True
+    assert str(custom) in check["detail"]
+
+
+def test_cli_setup_config_path_override(project: Path, home: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    from paleoast_agent.cli import main
+
+    custom = home / "custom" / "config.json"
+    assert main(["setup", "--project", str(project), "--client", "workbuddy", "--config-path", str(custom)]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["path"] == str(custom)
+    assert custom.is_file()
+
+
+def test_cli_doctor_config_path_override(project: Path, home: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    from paleoast_agent.cli import main
+
+    custom = _write_client_config(home / "custom.json")
+    rc = main(["doctor", "--project", str(project), "--client", "claude-code", "--config-path", str(custom)])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    checks = {item["name"]: item for item in payload["checks"]}
+    assert checks["client:claude-code"]["ok"] is True
+    assert str(custom) in checks["client:claude-code"]["detail"]

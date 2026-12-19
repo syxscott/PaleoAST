@@ -233,12 +233,24 @@ def build_parser() -> argparse.ArgumentParser:
     setup.add_argument("--dry-run", action="store_true", help="Print the result without writing")
     setup.add_argument("--print", dest="print_only", action="store_true", help="Print config text only")
     setup.add_argument("--verify", action="store_true", help="Verify the MCP handshake after writing the config")
+    setup.add_argument(
+        "--config-path",
+        type=Path,
+        default=None,
+        help="Write this config file instead of the detected one",
+    )
 
     doctor_parser = subparsers.add_parser("doctor", help="Check the Agent/MCP installation and client configs")
     doctor_parser.add_argument("--project", type=Path, help="Optional project root to validate")
     doctor_parser.add_argument("--client", action="append", choices=CLIENT_IDS, help="Limit client checks")
     doctor_parser.add_argument("--strict", action="store_true", help="Exit non-zero when a configuration check fails")
     doctor_parser.add_argument("--verify", action="store_true", help="Perform live MCP and Bridge checks")
+    doctor_parser.add_argument(
+        "--config-path",
+        type=Path,
+        default=None,
+        help="Check this config file instead of the detected one",
+    )
 
     verify_client_parser = subparsers.add_parser(
         "verify-client", help="Read a client config and verify the MCP handshake"
@@ -584,13 +596,25 @@ def _dispatch(args: argparse.Namespace) -> Any:
                     }
                 )
             else:
-                installed = install(client, args.project, scope=args.scope, command=command, dry_run=args.dry_run)
+                installed = install(
+                    client,
+                    args.project,
+                    scope=args.scope,
+                    command=command,
+                    dry_run=args.dry_run,
+                    config_path_override=args.config_path,
+                )
                 if args.verify and not args.dry_run:
                     installed["verify"] = verify_client(client, args.project, command=command)
                 results.append(installed)
         return results[0] if len(results) == 1 else {"results": results}
     if args.command == "doctor":
-        return doctor(args.project, clients=tuple(args.client or CLIENT_IDS), verify=args.verify)
+        return doctor(
+            args.project,
+            clients=tuple(args.client or CLIENT_IDS),
+            verify=args.verify,
+            config_path_override=args.config_path,
+        )
     raise AgentError("invalid_command", "Unsupported command")
 
 

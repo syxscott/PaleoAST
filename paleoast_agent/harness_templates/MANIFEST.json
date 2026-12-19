@@ -1,0 +1,86 @@
+{
+  "clients": [
+    "claude-code",
+    "codex",
+    "workbuddy",
+    "minimax-code"
+  ],
+  "files": [
+    {
+      "path": "__init__.py",
+      "sha256": "5d9ad9e44ba100e8c34040a54e0d8dcde401533d0553ec2017609e9d7dda0c27",
+      "size": 549
+    },
+    {
+      "path": "claude-code/.claude-plugin/plugin.json",
+      "sha256": "29ba8d356bf4dca33274d381afde8a168e51e09b4f6c895d78152a6673cc1733",
+      "size": 410
+    },
+    {
+      "path": "claude-code/.mcp.json",
+      "sha256": "3d9e4a04db215fede2714a4d1437d0bf9c076b6526bf31be2022d2095f11f95a",
+      "size": 165
+    },
+    {
+      "path": "claude-code/skills/paleoast/SKILL.md",
+      "sha256": "0ec036a20f413e7ae9a2983712af979b345beab8baabce366fecee3dfdb28324",
+      "size": 2465
+    },
+    {
+      "path": "codex/config.toml",
+      "sha256": "df3872e5655a82dcfb0f9d88326f34d2b50a8009888234b62b25f52f33d7b7d4",
+      "size": 725
+    },
+    {
+      "path": "codex/skills/paleoast/SKILL.md",
+      "sha256": "1b258e2d1460665e8e1c150006f0a2a9d36a5c1981a06f06c950e287894b72e8",
+      "size": 1901
+    },
+    {
+      "path": "minimax-code/.minimax-plugin/plugin.json",
+      "sha256": "b20a90a853e848a301c1911b5c9587758d84dfce7673a36fd2c981e4c9a90d36",
+      "size": 627
+    },
+    {
+      "path": "minimax-code/icon.png",
+      "sha256": "8875eb84d7ca134b2981c8b99f3bb7364abc8da0ba3f4a64e4c889a1986dd739",
+      "size": 5844801
+    },
+    {
+      "path": "minimax-code/mcp.json",
+      "sha256": "21bc20b02e9be35ddfdd5cbe03ae244573d147c7ce7170d30f19ea9f5567caf8",
+      "size": 196
+    },
+    {
+      "path": "minimax-code/paleoast.mcp.json",
+      "sha256": "21bc20b02e9be35ddfdd5cbe03ae244573d147c7ce7170d30f19ea9f5567caf8",
+      "size": 196
+    },
+    {
+      "path": "minimax-code/skills/paleoast/SKILL.md",
+      "sha256": "3d9f9891bf3eeb7a13e92281b3ba47da1ab47b24adb7fbc2005bbb4f2342ef1a",
+      "size": 2050
+    },
+    {
+      "path": "README.md",
+      "sha256": "bf35e0b829d125138513f4794e634c8aa0e23785e5bcc3c1a8a2618ecd184c57",
+      "size": 2639
+    },
+    {
+      "path": "workbuddy/mcp.json",
+      "sha256": "1ffc7f651151cf1955a54cfe1c06c9916aa2527c5a02c67f861c25fbbd68e182",
+      "size": 171
+    },
+    {
+      "path": "workbuddy/skills/paleoast/config.yaml",
+      "sha256": "d85cd4cf9d9758560529279611c9710cf08217e13653614101f1cf565e07042f",
+      "size": 244
+    },
+    {
+      "path": "workbuddy/skills/paleoast/SKILL.md",
+      "sha256": "4c1993b657f6a3ccb7e6d563eabc3b19fa72a92206229929732f5d774d79b5c5",
+      "size": 1836
+    }
+  ],
+  "source": "harness"
+}

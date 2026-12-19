@@ -26,6 +26,10 @@ from .jsoncodec import dumps_canonical, loads_strict
 from .paths import atomic_write_text
 
 CLIENT_IDS = ("claude-code", "codex", "workbuddy", "minimax-code")
+# WorkBuddy Code IDE has shipped under two directory names.  The newer
+# ``.codebuddy`` wins, but an existing ``.workbuddy`` install must keep
+# working, so detection looks at both.
+WORKBUDDY_CONFIG_DIRS = (".codebuddy", ".workbuddy")
 SERVER_NAME = "paleoast"
 
 
@@ -33,8 +37,25 @@ def _home() -> Path:
     return Path.home()
 
 
-def config_path(client: str, *, scope: str = "user", project_root: Path | str | None = None) -> Path:
-    """Return the config file a client reads for this scope."""
+def workbuddy_config_candidates() -> list[Path]:
+    """Return every user-level file a WorkBuddy build may read, best first."""
+
+    home = _home()
+    return [home / name / "mcp.json" for name in WORKBUDDY_CONFIG_DIRS]
+
+
+def config_path(
+    client: str,
+    *,
+    scope: str = "user",
+    project_root: Path | str | None = None,
+    override: Path | str | None = None,
+) -> Path:
+    """Return the config file a client reads for this scope.
+
+    ``override`` wins over every rule below; ``--config-path`` uses it to point
+    setup and doctor at a file the detection cannot guess.
+    """
 
     if client not in CLIENT_IDS:
         raise AgentError("invalid_client", f"Unknown MCP client: {client}")
@@ -42,6 +63,8 @@ def config_path(client: str, *, scope: str = "user", project_root: Path | str | 
         raise AgentError("invalid_scope", "scope must be 'user' or 'project'")
     if client in {"workbuddy", "minimax-code"} and scope == "project":
         raise AgentError("invalid_scope", f"{client} reads only the user-level config")
+    if override is not None:
+        return Path(override)
     base = Path(project_root).resolve() if project_root is not None else Path.cwd()
     if client == "claude-code":
         return base / ".mcp.json" if scope == "project" else _home() / ".claude.json"
@@ -49,8 +72,10 @@ def config_path(client: str, *, scope: str = "user", project_root: Path | str | 
         directory = base / ".codex" if scope == "project" else _home() / ".codex"
         return directory / "config.toml"
     if client == "workbuddy":
-        # WorkBuddy Code IDE reads only the user-level file.
-        return _home() / ".codebuddy" / "mcp.json"
+        codebuddy, workbuddy = workbuddy_config_candidates()
+        if not codebuddy.exists() and workbuddy.exists():
+            return workbuddy
+        return codebuddy
     return _home() / ".minimax" / "mcp.json"
 
 
@@ -145,11 +170,12 @@ def install(
     scope: str = "user",
     command: list[str] | None = None,
     dry_run: bool = False,
+    config_path_override: Path | str | None = None,
 ) -> dict[str, Any]:
     root = Path(project_root).resolve()
     if not (root / "project.json").is_file():
         raise AgentError("invalid_project", f"Not a PaleoAST project: {root}")
-    path = config_path(client, scope=scope, project_root=root)
+    path = config_path(client, scope=scope, project_root=root, override=config_path_override)
     try:
         existing = path.read_text(encoding="utf-8") if path.exists() else ""
     except (OSError, UnicodeError) as exc:
@@ -438,11 +464,43 @@ def _bridge_check(root: Path, verify: bool) -> dict[str, Any]:
     return _check("bridge", True, f"GUI Bridge bound at {host}:{port}", critical=False, readiness=True)
 
 
+def _client_candidates(client: str, project_root: Path | str | None) -> list[Path]:
+    if client == "workbuddy":
+        # Both directories a WorkBuddy build may read; the detected one is
+        # returned first by ``config_path``.
+        return workbuddy_config_candidates()
+    candidates = [config_path(client, scope="user", project_root=project_root)]
+    if project_root is not None and client in {"claude-code", "codex"}:
+        candidates.append(config_path(client, scope="project", project_root=project_root))
+    return candidates
+
+
+def _client_check(
+    client: str,
+    project_root: Path | str | None,
+    config_path_override: Path | str | None,
+) -> dict[str, Any]:
+    candidates = (
+        [Path(config_path_override)] if config_path_override is not None else _client_candidates(client, project_root)
+    )
+    found = next((path for path in candidates if _config_has_entry(client, path)), None)
+    if found is None:
+        detail = "not configured: " + "; ".join(str(path) for path in candidates)
+        return _check(f"client:{client}", False, detail, critical=False)
+    reported = [found]
+    if client == "workbuddy" and config_path_override is None:
+        # Both directories can exist at once; name every file that does so the
+        # user can see which one setup wrote and which one is stale.
+        reported = [found, *[path for path in candidates if path != found and path.exists()]]
+    return _check(f"client:{client}", True, "; ".join(str(path) for path in reported), critical=False)
+
+
 def doctor(
     project_root: Path | str | None = None,
     *,
     clients: tuple[str, ...] = CLIENT_IDS,
     verify: bool = False,
+    config_path_override: Path | str | None = None,
 ) -> dict[str, Any]:
     checks: list[dict[str, Any]] = []
     checks.append(_check("python", sys.version_info >= (3, 11), f"Python {sys.version.split()[0]}"))
@@ -474,12 +532,6 @@ def doctor(
         )
         checks.append(_bridge_check(root, verify))
     for client in clients:
-        candidates = [config_path(client, scope="user", project_root=project_root)]
-        if project_root is not None and client in {"claude-code", "codex"}:
-            candidates.append(config_path(client, scope="project", project_root=project_root))
-        found = next((path for path in candidates if _config_has_entry(client, path)), None)
-        ok = found is not None
-        detail = str(found) if found else "not configured: " + "; ".join(str(path) for path in candidates)
-        checks.append(_check(f"client:{client}", ok, detail, critical=False))
+        checks.append(_client_check(client, project_root, config_path_override))
     healthy = all(item["ok"] for item in checks if item["critical"])
     return {"healthy": healthy, "checks": checks}

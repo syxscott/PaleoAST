@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "paleoast": {
+      "type": "stdio",
+      "command": "paleoast-agent-mcp",
+      "args": ["--project", "${CLAUDE_PROJECT_DIR}"]
+    }
+  }
+}
