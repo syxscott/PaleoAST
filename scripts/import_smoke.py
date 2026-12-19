@@ -59,6 +59,7 @@ DECLARED_PACKAGES = [
     "morpho3d",
     "morphometrics",
     "paleoast_agent",
+    "paleoast_agent.harness_templates",
     "parsers",
     "phylogenetics",
     "plugins",

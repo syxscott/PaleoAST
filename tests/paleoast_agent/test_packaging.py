@@ -466,11 +466,18 @@ def test_committed_harness_templates_match_the_harness_tree() -> None:
     harness_dir = Path("harness")
     templates = Path("paleoast_agent") / "harness_templates"
     assert templates.is_dir()
-    source_files = {path.relative_to(harness_dir).as_posix() for path in harness_dir.rglob("*") if path.is_file()}
+    source_files = {
+        path.relative_to(harness_dir).as_posix()
+        for path in harness_dir.rglob("*")
+        if path.is_file() and "__pycache__" not in path.parts and path.suffix != ".pyc"
+    }
     target_files = {
         path.relative_to(templates).as_posix()
         for path in templates.rglob("*")
-        if path.is_file() and path.name not in {"__init__.py", "MANIFEST.json"}
+        if path.is_file()
+        and path.name not in {"__init__.py", "MANIFEST.json"}
+        and "__pycache__" not in path.parts
+        and path.suffix != ".pyc"
     }
     assert source_files == target_files
     for relative in sorted(source_files):
