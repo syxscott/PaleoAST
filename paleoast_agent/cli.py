@@ -13,7 +13,7 @@ from .audit import audited_call
 from .bridge_client import BridgeClient
 from .catalog import CatalogService
 from .errors import AgentError
-from .harness import CLIENT_IDS, doctor, install, print_config
+from .harness import CLIENT_IDS, doctor, install, print_config, verify_client, verify_client_config
 from .job_store import JobStore
 from .jobs import JobManager, _validated_seed
 from .jsoncodec import loads_strict
@@ -198,11 +198,20 @@ def build_parser() -> argparse.ArgumentParser:
     setup.add_argument("--mcp-command", default=None, help="Explicit MCP server executable")
     setup.add_argument("--dry-run", action="store_true", help="Print the result without writing")
     setup.add_argument("--print", dest="print_only", action="store_true", help="Print config text only")
+    setup.add_argument("--verify", action="store_true", help="Verify the MCP handshake after writing the config")
 
     doctor_parser = subparsers.add_parser("doctor", help="Check the Agent/MCP installation and client configs")
     doctor_parser.add_argument("--project", type=Path, help="Optional project root to validate")
     doctor_parser.add_argument("--client", action="append", choices=CLIENT_IDS, help="Limit client checks")
     doctor_parser.add_argument("--strict", action="store_true", help="Exit non-zero when a non-critical check fails")
+    doctor_parser.add_argument("--verify", action="store_true", help="Perform live MCP and Bridge checks")
+
+    verify_client_parser = subparsers.add_parser(
+        "verify-client", help="Read a client config and verify the MCP handshake"
+    )
+    verify_client_parser.add_argument("--client", required=True, choices=CLIENT_IDS, help="Client whose config to read")
+    verify_client_parser.add_argument("--project", type=Path, required=True, help="PaleoAST project root")
+    verify_client_parser.add_argument("--scope", choices=("user", "project"), default="user", help="Config scope")
     return parser
 
 
@@ -357,6 +366,8 @@ def _dispatch(args: argparse.Namespace) -> Any:
             return registry.list()
         if args.action == "resolve":
             return {"project_id": args.id, "root": registry.resolve(args.id).as_posix()}
+    if args.command == "verify-client":
+        return verify_client_config(args.client, args.project, scope=args.scope)
     if args.command == "setup":
         clients = args.client or list(CLIENT_IDS)
         command = [args.mcp_command] if args.mcp_command else None
@@ -370,10 +381,13 @@ def _dispatch(args: argparse.Namespace) -> Any:
                     }
                 )
             else:
-                results.append(install(client, args.project, scope=args.scope, command=command, dry_run=args.dry_run))
+                installed = install(client, args.project, scope=args.scope, command=command, dry_run=args.dry_run)
+                if args.verify and not args.dry_run:
+                    installed["verify"] = verify_client(client, args.project, command=command)
+                results.append(installed)
         return results[0] if len(results) == 1 else {"results": results}
     if args.command == "doctor":
-        return doctor(args.project, clients=tuple(args.client or CLIENT_IDS))
+        return doctor(args.project, clients=tuple(args.client or CLIENT_IDS), verify=args.verify)
     raise AgentError("invalid_command", "Unsupported command")
 
 
@@ -386,7 +400,7 @@ def _emit_error(error: dict[str, Any]) -> None:
 
 
 def _require_existing_project_root(args: argparse.Namespace) -> None:
-    if args.command in {"catalog", "registry", "setup", "doctor"}:
+    if args.command in {"catalog", "registry", "setup", "doctor", "verify-client"}:
         return
     if args.command == "project" and args.action in {"create", "import"}:
         return
@@ -405,7 +419,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         args = build_parser().parse_args(arguments)
         _require_existing_project_root(args)
-        if args.command in {"catalog", "registry", "setup", "doctor"} or (
+        if args.command in {"catalog", "registry", "setup", "doctor", "verify-client"} or (
             args.command == "repro" and args.action == "export-lock"
         ):
             result = _dispatch(args)

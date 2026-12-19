@@ -1,6 +1,12 @@
 from __future__ import annotations
 
 import json
+import socket
+import sys
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
+from importlib.metadata import version
 from pathlib import Path
 
 import pytest
@@ -117,3 +123,136 @@ def test_install_rejects_non_project(tmp_path: Path, home: Path) -> None:
     with pytest.raises(AgentError) as caught:
         harness.install("claude-code", tmp_path, command=["paleoast-agent-mcp"])
     assert caught.value.code == "invalid_project"
+
+
+def _real_command() -> list[str]:
+    return [sys.executable, "-m", "paleoast_agent.mcp"]
+
+
+def test_verify_client_real_handshake(project: Path) -> None:
+    result = harness.verify_client(
+        "claude-code",
+        project,
+        command=_real_command(),
+        timeout_s=60.0,
+    )
+    assert result["verified"] is True
+    assert "project_inspect" in result["tools"]
+    assert result["server_version"] == version("paleoast")
+
+
+def test_verify_client_invalid_command(project: Path) -> None:
+    result = harness.verify_client("claude-code", project, command=["/nonexistent/paleoast-agent-mcp"])
+    assert result["verified"] is False
+    assert result["error"]["code"] == "verify_command_not_found"
+
+
+def test_verify_client_invalid_project(tmp_path: Path) -> None:
+    empty = tmp_path / "not-a-project"
+    empty.mkdir()
+    result = harness.verify_client("codex", empty)
+    assert result["error"]["code"] == "invalid_project"
+
+
+def test_verify_client_config_missing_entry(project: Path, home: Path) -> None:
+    result = harness.verify_client_config("claude-code", project)
+    assert result["verified"] is False
+    assert result["error"]["code"] == "client_entry_missing"
+
+
+def test_verify_client_config_missing_codex_entry(project: Path, home: Path) -> None:
+    (home / ".codex").mkdir()
+    (home / ".codex" / "config.toml").write_text('[mcp_servers.other]\ncommand = "other"\n', encoding="utf-8")
+    result = harness.verify_client_config("codex", project)
+    assert result["verified"] is False
+    assert result["error"]["code"] == "client_entry_missing"
+
+
+def test_verify_client_config_reads_codex_entry(project: Path, home: Path) -> None:
+    (home / ".codex").mkdir()
+    command = _real_command()
+    args = [*command[1:], "--project", str(project.resolve())]
+    (home / ".codex" / "config.toml").write_text(
+        f"[mcp_servers.paleoast]\ncommand = {json.dumps(command[0])}\nargs = {json.dumps(args)}\n",
+        encoding="utf-8",
+    )
+    result = harness.verify_client_config("codex", project)
+    assert result["verified"] is True
+    assert "project_inspect" in result["tools"]
+
+
+def test_doctor_reports_missing_bridge(project: Path, home: Path) -> None:
+    report = harness.doctor(project)
+    checks = {item["name"]: item for item in report["checks"]}
+    assert checks["bridge"]["ok"] is False
+    assert "not bound" in checks["bridge"]["detail"]
+
+
+@contextmanager
+def _bound_not_listening() -> Iterator[int]:
+    sock = socket.socket()
+    try:
+        sock.bind(("127.0.0.1", 0))
+        yield sock.getsockname()[1]
+    finally:
+        sock.close()
+
+
+def test_doctor_verify_unreachable_bridge(project: Path, home: Path) -> None:
+    with _bound_not_listening() as port:
+        bridge = {
+            "host": "127.0.0.1",
+            "port": port,
+            "token": "test-token",
+            "project_root": str(project.resolve()),
+        }
+        (project / "agent-bridge.json").write_text(json.dumps(bridge), encoding="utf-8")
+        report = harness.doctor(project, verify=True)
+    checks = {item["name"]: item for item in report["checks"]}
+    assert checks["bridge"]["ok"] is False
+    assert "bridge_unavailable" in checks["bridge"]["detail"]
+
+
+def _start_fake_bridge() -> tuple[int, threading.Thread]:
+    server = socket.socket()
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server.bind(("127.0.0.1", 0))
+    server.listen(1)
+    port = server.getsockname()[1]
+
+    def serve() -> None:
+        try:
+            connection, _ = server.accept()
+            with connection:
+                connection.settimeout(10.0)
+                data = b""
+                while b"\n" not in data:
+                    chunk = connection.recv(4096)
+                    if not chunk:
+                        break
+                    data += chunk
+                response = json.dumps({"ok": True, "result": {"name": "demo"}}).encode("utf-8") + b"\n"
+                connection.sendall(response)
+        finally:
+            server.close()
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    return port, thread
+
+
+def test_doctor_verify_fake_bridge(project: Path, home: Path) -> None:
+    port, thread = _start_fake_bridge()
+    try:
+        bridge = {
+            "host": "127.0.0.1",
+            "port": port,
+            "token": "test-token",
+            "project_root": str(project.resolve()),
+        }
+        (project / "agent-bridge.json").write_text(json.dumps(bridge), encoding="utf-8")
+        report = harness.doctor(project, verify=True)
+        checks = {item["name"]: item for item in report["checks"]}
+        assert checks["bridge"]["ok"] is True
+    finally:
+        thread.join(timeout=10)

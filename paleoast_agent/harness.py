@@ -9,14 +9,18 @@ not drift apart.
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
+import ipaddress
 import json
 import os
 import shutil
 import sys
+import tomllib
 from pathlib import Path
 from typing import Any
 
+from .bridge_client import BridgeClient
 from .errors import AgentError
 from .jsoncodec import dumps_canonical, loads_strict
 from .paths import atomic_write_text
@@ -188,7 +192,226 @@ def _config_has_entry(client: str, path: Path) -> bool:
     return isinstance(servers, dict) and SERVER_NAME in servers
 
 
-def doctor(project_root: Path | str | None = None, *, clients: tuple[str, ...] = CLIENT_IDS) -> dict[str, Any]:
+def _command_available(argv: list[str]) -> bool:
+    """True when argv names an executable or an importable module."""
+
+    try:
+        if len(argv) >= 3 and argv[1] == "-m":
+            return importlib.util.find_spec(str(argv[2])) is not None
+        return Path(str(argv[0])).is_file() or shutil.which(str(argv[0])) is not None
+    except (ImportError, ModuleNotFoundError, OSError, ValueError):
+        return False
+
+
+def _verify_error(code: str, message: str) -> dict[str, Any]:
+    """Build the failure envelope shared by every verify helper."""
+
+    return {
+        "verified": False,
+        "tools": [],
+        "server_version": None,
+        "error": {"code": code, "message": message},
+    }
+
+
+async def _handshake(argv: list[str], timeout_s: float) -> dict[str, Any]:
+    """Run initialize, list_tools and project_inspect over a stdio server."""
+
+    from mcp import ClientSession
+    from mcp.client.stdio import StdioServerParameters, stdio_client
+
+    parameters = StdioServerParameters(command=argv[0], args=argv[1:])
+
+    async def _run() -> dict[str, Any]:
+        # Parenthesized context managers keep both ends of the stdio pipe open
+        # for the whole handshake; they close in reverse order on exit.
+        async with (
+            stdio_client(parameters) as (read_stream, write_stream),
+            ClientSession(read_stream, write_stream) as session,
+        ):
+            initialized = await session.initialize()
+            listed = await session.list_tools()
+            names = [tool.name for tool in listed.tools]
+            server_info = getattr(initialized, "serverInfo", None)
+            server_version = getattr(server_info, "version", None) if server_info is not None else None
+            if "project_inspect" in names:
+                await session.call_tool("project_inspect", {})
+            return {
+                "verified": True,
+                "tools": names,
+                "server_version": server_version,
+                "error": None,
+            }
+
+    return await asyncio.wait_for(_run(), timeout=timeout_s)
+
+
+def verify_client(
+    client: str,
+    project_root: Path | str,
+    *,
+    command: list[str] | None = None,
+    timeout_s: float = 30.0,
+) -> dict[str, Any]:
+    """Start the MCP server and prove it can initialize and list tools."""
+
+    if client not in CLIENT_IDS:
+        raise AgentError("invalid_client", f"Unknown MCP client: {client}")
+    root = Path(project_root).resolve()
+    if not (root / "project.json").is_file():
+        return _verify_error("invalid_project", f"Not a PaleoAST project: {root}")
+    argv = list(command or resolve_mcp_command())
+    # A command read back from a client config already carries --project; do
+    # not append a second one when the caller supplied it.
+    if "--project" not in argv:
+        argv = [*argv, "--project", str(root)]
+    if not _command_available(argv):
+        return _verify_error(
+            "verify_command_not_found",
+            f"MCP server command is not available: {' '.join(argv)}",
+        )
+    try:
+        return asyncio.run(_handshake(argv, timeout_s))
+    except TimeoutError:
+        return _verify_error(
+            "verify_timeout",
+            f"MCP handshake did not finish within {timeout_s} seconds",
+        )
+    except AgentError as exc:
+        return _verify_error(exc.code, exc.message)
+    except Exception as exc:
+        return _verify_error("verify_failed", f"{type(exc).__name__}: {exc}")
+
+
+def _client_entry(client: str, path: Path) -> tuple[str, list[str]] | None:
+    """Read the paleoast server entry from a client config file."""
+
+    if not path.is_file():
+        return None
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return None
+    if client == "codex":
+        try:
+            data = tomllib.loads(text)
+        except tomllib.TOMLDecodeError:
+            return None
+        servers = data.get("mcp_servers")
+    else:
+        try:
+            data = loads_strict(text)
+        except AgentError:
+            return None
+        servers = data.get("mcpServers") if isinstance(data, dict) else None
+    if not isinstance(servers, dict):
+        return None
+    entry = servers.get(SERVER_NAME)
+    if not isinstance(entry, dict):
+        return None
+    raw_command = entry.get("command")
+    raw_args = entry.get("args", [])
+    if not isinstance(raw_command, str) or not raw_command:
+        return None
+    if not isinstance(raw_args, list) or not all(isinstance(item, str) for item in raw_args):
+        return None
+    return raw_command, list(raw_args)
+
+
+def verify_client_config(
+    client: str,
+    project_root: Path | str,
+    *,
+    scope: str = "user",
+) -> dict[str, Any]:
+    """Verify the client's own config entry end to end."""
+
+    root = Path(project_root).resolve()
+    path = config_path(client, scope=scope, project_root=root)
+    entry = _client_entry(client, path)
+    if entry is None:
+        return _verify_error(
+            "client_entry_missing",
+            f"No {SERVER_NAME} entry in {client} config: {path}",
+        )
+    command, args = entry
+    return verify_client(client, root, command=[command, *args])
+
+
+def _loopback(host: str) -> bool:
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _bridge_check(root: Path, verify: bool) -> dict[str, Any]:
+    """Report whether the GUI Bridge is bound to this project."""
+
+    bridge_path = root / "agent-bridge.json"
+    if not bridge_path.is_file():
+        return _check(
+            "bridge",
+            False,
+            f"GUI Bridge is not bound: {bridge_path} is missing",
+            critical=False,
+        )
+    try:
+        config = loads_strict(bridge_path.read_text(encoding="utf-8"))
+    except (AgentError, OSError, UnicodeError):
+        config = None
+    if not isinstance(config, dict):
+        return _check(
+            "bridge",
+            False,
+            "not bound: GUI Bridge connection file is not a JSON object",
+            critical=False,
+        )
+    host = config.get("host")
+    if not isinstance(host, str) or not _loopback(host):
+        return _check(
+            "bridge",
+            False,
+            "not bound: GUI Bridge host is not a loopback address",
+            critical=False,
+        )
+    token = config.get("token")
+    if not isinstance(token, str) or not token.strip():
+        return _check("bridge", False, "GUI Bridge token is empty", critical=False)
+    configured = config.get("project_root")
+    try:
+        resolved = Path(str(configured)).resolve() if isinstance(configured, str) and configured else None
+    except (OSError, RuntimeError, ValueError):
+        resolved = None
+    if resolved != root:
+        return _check(
+            "bridge",
+            False,
+            f"not bound: GUI Bridge project_root does not match {root}",
+            critical=False,
+        )
+    if verify:
+        try:
+            BridgeClient(root).request("project_inspect", {})
+        except AgentError as exc:
+            return _check("bridge", False, f"{exc.code}: {exc.message}", critical=False)
+        except Exception as exc:
+            return _check(
+                "bridge",
+                False,
+                f"bridge_unavailable: {type(exc).__name__}: {exc}",
+                critical=False,
+            )
+    port = config.get("port")
+    return _check("bridge", True, f"GUI Bridge bound at {host}:{port}", critical=False)
+
+
+def doctor(
+    project_root: Path | str | None = None,
+    *,
+    clients: tuple[str, ...] = CLIENT_IDS,
+    verify: bool = False,
+) -> dict[str, Any]:
     checks: list[dict[str, Any]] = []
     checks.append(_check("python", sys.version_info >= (3, 11), f"Python {sys.version.split()[0]}"))
     try:
@@ -207,13 +430,7 @@ def doctor(project_root: Path | str | None = None, *, clients: tuple[str, ...] =
         mcp_detail = f"mcp package cannot be imported: {type(exc).__name__}"
     checks.append(_check("mcp-sdk", mcp_ok, mcp_detail))
     command = resolve_mcp_command()
-
-    def command_available(argv: list[str]) -> bool:
-        if len(argv) >= 3 and argv[1] == "-m":
-            return importlib.util.find_spec(argv[2]) is not None
-        return Path(argv[0]).is_file() or shutil.which(argv[0]) is not None
-
-    checks.append(_check("mcp-command", command_available(command), " ".join(command)))
+    checks.append(_check("mcp-command", _command_available(command), " ".join(command)))
     if project_root is not None:
         root = Path(project_root).resolve()
         checks.append(
@@ -223,6 +440,7 @@ def doctor(project_root: Path | str | None = None, *, clients: tuple[str, ...] =
                 str(root) if (root / "project.json").is_file() else f"not a PaleoAST project: {root}",
             )
         )
+        checks.append(_bridge_check(root, verify))
     for client in clients:
         candidates = [config_path(client, scope="user", project_root=project_root)]
         if project_root is not None and client in {"claude-code", "codex"}:
