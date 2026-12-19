@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 import configparser
 import copy
+import json
 import os
 import re
 import shutil
@@ -560,3 +561,63 @@ def test_compose_configuration_is_valid_when_docker_is_available() -> None:
     )
 
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def _pyproject_version() -> str:
+    match = re.search(r'^version\s*=\s*"([^"]+)"', _read("pyproject.toml"), re.MULTILINE)
+    assert match is not None, "pyproject.toml is missing [project].version"
+    return match.group(1)
+
+
+def test_server_json_is_valid_registry_metadata() -> None:
+    server = json.loads(_read("server.json"))
+
+    assert isinstance(server, dict)
+    assert server["name"] == "io.github.syxscott/paleoast"
+    assert re.fullmatch(r"[a-zA-Z0-9.-]+/[a-zA-Z0-9._-]+", server["name"])
+    assert server["version"] == _pyproject_version()
+    assert isinstance(server["description"], str) and server["description"]
+    remotes = server["remotes"]
+    assert isinstance(remotes, list) and remotes
+    assert any(remote.get("type") == "streamable-http" for remote in remotes)
+
+
+def test_server_json_embeds_no_secrets() -> None:
+    source = _read("server.json")
+
+    assert "--auth-token" not in source
+    assert "PALEOAST_MCP_TOKEN=" not in source
+    assert not re.search(r"(?i)(bearer\s+[A-Za-z0-9._-]{8,}|sk-[A-Za-z0-9]{8,})", source)
+
+
+def test_dockerfile_agent_omits_qt_and_xcb_packages() -> None:
+    dockerfile = _read("deploy/Dockerfile.agent")
+    lowered = dockerfile.lower()
+
+    for package in ("libegl1", "libgl1", "libxkbcommon0", "libxcb", "pyqt6"):
+        assert package not in lowered, f"deploy/Dockerfile.agent must not install {package}"
+    assert '".[agent]"' in dockerfile
+    assert "USER 10001:10001" in dockerfile
+    assert 'ENTRYPOINT ["paleoast-agent-mcp"]' in dockerfile
+    assert "EXPOSE 8000" in dockerfile
+    assert "/healthz" in dockerfile
+
+
+def test_compose_declares_the_slim_agent_service() -> None:
+    compose = _read("deploy/docker-compose.yml")
+
+    assert "dockerfile: deploy/Dockerfile.agent" in compose
+
+
+def test_docker_smoke_script_compiles() -> None:
+    source = (ROOT / "scripts/docker_smoke.py").read_text(encoding="utf-8")
+
+    compile(source, "scripts/docker_smoke.py", "exec")
+
+
+def test_registry_publishing_doc_warns_against_unapproved_publish() -> None:
+    doc = _read("docs/registry-publishing.md")
+    lowered = doc.lower()
+
+    assert "do not publish without user approval" in lowered
+    assert "public url" in lowered
