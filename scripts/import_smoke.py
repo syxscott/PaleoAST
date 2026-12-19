@@ -59,7 +59,6 @@ DECLARED_PACKAGES = [
     "morpho3d",
     "morphometrics",
     "paleoast_agent",
-    "paleoast_agent.harness_templates",
     "parsers",
     "phylogenetics",
     "plugins",
@@ -343,7 +342,9 @@ def _check_matches_pyproject() -> None:
 
     # Compare against the package roots, ignoring the trailing "*" wildcard
     # and any nested subpackage pattern.
-    declared_roots = sorted({p.rstrip("*").rstrip(".") for p in include})
+    # Nested packages (e.g. paleoast_agent.harness_templates) are verified by
+    # the import check below; the manifest comparison is top-level only.
+    declared_roots = sorted({p.split(".", 1)[0].rstrip("*").rstrip(".") for p in include})
     if declared_roots != sorted(DECLARED_PACKAGES):
         _fail(
             "DECLARED_PACKAGES is out of sync with pyproject.toml\n"
