@@ -45,7 +45,9 @@ EXPECTED_TOOLS = {
     "job_cancel",
     "job_list",
     "run_list",
+    "artifact_link",
     "artifact_read",
+    "result_link",
     "result_read",
     "patch_create",
     "patch_preview",
@@ -74,6 +76,41 @@ EXPECTED_TEMPLATES = {
     "paleoast://snapshot/{snapshot_id}/results",
     "paleoast://snapshot/{snapshot_id}/result/{run_id}",
     "paleoast://snapshot/{snapshot_id}/artifact/{artifact_path}",
+}
+CORE_TOOLS = {
+    "project_inspect",
+    "project_validate",
+    "data_summary",
+    "catalog_list",
+    "catalog_describe",
+    "project_list",
+}
+ANALYSIS_TOOLS = CORE_TOOLS | {
+    "snapshot_create",
+    "snapshot_work",
+    "analysis_run",
+    "workflow_run",
+    "job_status",
+    "job_cancel",
+    "job_list",
+    "run_list",
+    "result_read",
+    "artifact_read",
+    "analysis_run_wait",
+}
+ANALYSIS_MUTATING_TOOLS = ANALYSIS_TOOLS - {
+    "project_inspect",
+    "project_validate",
+    "data_summary",
+    "catalog_list",
+    "catalog_describe",
+    "project_list",
+    "job_status",
+    "job_list",
+    "run_list",
+    "result_read",
+    "artifact_read",
+    "analysis_run_wait",
 }
 
 
@@ -161,6 +198,40 @@ def call_tool(server: Any, name: str, arguments: dict[str, Any] | None = None) -
         texts = [json.loads(item.text) for item in result if hasattr(item, "text")]
         return texts[0] if len(texts) == 1 else texts
     return result
+
+
+def call_tool_blocks(server: Any, name: str, arguments: dict[str, Any] | None = None) -> Any:
+    """Call a tool and return its raw MCP content blocks, or an error envelope."""
+    from mcp.server.fastmcp.exceptions import ToolError
+
+    try:
+        result = asyncio.run(server.call_tool(name, arguments or {}))
+    except ToolError as exc:
+        return {"error": error_envelope(str(exc))}
+    blocks = result[0] if isinstance(result, tuple) else result
+    return list(blocks) if isinstance(blocks, (list, tuple)) else blocks
+
+
+def make_profile_server(project_root: Path, profile: str, *, read_only: bool = False) -> Any:
+    """Build a server exposing one tool profile with project_list available."""
+
+    def resolver(_project_id: str | None = None) -> Path:
+        return project_root
+
+    def lister() -> dict[str, Any]:
+        return {"projects": []}
+
+    return mcp_adapter.build_server(
+        project_root,
+        profile=profile,
+        read_only=read_only,
+        project_resolver=resolver,
+        project_lister=lister,
+    )
+
+
+def tool_names(server: Any) -> set[str]:
+    return {tool.name for tool in asyncio.run(server.list_tools())}
 
 
 def read_resource(server: Any, uri: str) -> bytes:
@@ -1154,3 +1225,146 @@ def test_main_does_not_mask_broken_sdk_dependency(project_root: Path, monkeypatc
     with pytest.raises(ModuleNotFoundError) as caught:
         mcp_adapter.main(["--project", str(project_root)])
     assert caught.value.name == "_win32sysloader"
+
+
+def test_profile_core_exposes_exact_tool_set(project_root: Path) -> None:
+    instance = make_profile_server(project_root, "core")
+    try:
+        assert tool_names(instance) == CORE_TOOLS
+    finally:
+        instance._paleoast_jobs.close()
+
+
+def test_profile_analysis_excludes_mutating_tools_and_includes_analysis_tools(project_root: Path) -> None:
+    instance = make_profile_server(project_root, "analysis")
+    try:
+        names = tool_names(instance)
+        assert names == ANALYSIS_TOOLS
+        assert not (names & {"project_create", "patch_create", "patch_request_apply", "patch_request_rollback"})
+        for name in (
+            "snapshot_create",
+            "snapshot_work",
+            "analysis_run",
+            "workflow_run",
+            "job_status",
+            "job_cancel",
+            "job_list",
+            "run_list",
+            "result_read",
+            "artifact_read",
+            "analysis_run_wait",
+        ):
+            assert name in names
+    finally:
+        instance._paleoast_jobs.close()
+
+
+def test_profile_full_includes_all_tools(project_root: Path, sdk_available: None) -> None:
+    instance = mcp_adapter.build_server(project_root, profile="full")
+    try:
+        assert tool_names(instance) == EXPECTED_TOOLS
+    finally:
+        instance._paleoast_jobs.close()
+
+
+def test_profile_analysis_with_read_only_keeps_only_read_only_tools(project_root: Path) -> None:
+    instance = make_profile_server(project_root, "analysis", read_only=True)
+    try:
+        names = tool_names(instance)
+        assert names == ANALYSIS_TOOLS - ANALYSIS_MUTATING_TOOLS
+        assert not (names & {"snapshot_create", "snapshot_work", "analysis_run", "workflow_run", "job_cancel"})
+    finally:
+        instance._paleoast_jobs.close()
+
+
+def test_unknown_profile_raises_invalid_profile(project_root: Path) -> None:
+    with pytest.raises(AgentError) as caught:
+        mcp_adapter.build_server(project_root, profile="bogus")
+    assert caught.value.code == "invalid_profile"
+
+
+def test_main_invalid_profile_exits_two_with_invalid_profile(project_root: Path) -> None:
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "paleoast_agent.mcp",
+            "--project",
+            str(project_root),
+            "--profile",
+            "bogus",
+        ],
+        cwd=PROJECT_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+
+    assert completed.returncode == 2, completed.stderr
+    assert "invalid_profile" in completed.stderr
+
+
+def test_artifact_link_returns_resource_link_matching_artifact_read(server: Any, project_root: Path) -> None:
+    work = make_working_snapshot(project_root)
+    artifact = work / "results" / "nested" / "run_001.json"
+    artifact.parent.mkdir(parents=True)
+    artifact.write_text('{"status":"succeeded"}', encoding="utf-8")
+    relative = "results/nested/run_001.json"
+
+    descriptor = call_tool(server, "artifact_read", {"working_snapshot_id": "agent_001", "path": relative})
+    blocks = call_tool_blocks(server, "artifact_link", {"working_snapshot_id": "agent_001", "path": relative})
+
+    links = [block for block in blocks if getattr(block, "type", None) == "resource_link"]
+    assert len(links) == 1
+    assert str(links[0].uri) == descriptor["resource"]
+
+    texts = [block for block in blocks if getattr(block, "type", None) == "text"]
+    assert len(texts) == 1
+    summary = json.loads(texts[0].text)
+    assert summary["path"] == relative
+    assert summary["sha256"] == descriptor["sha256"]
+
+
+def test_result_link_returns_resource_link_with_json_mime(server: Any, project_root: Path) -> None:
+    work = make_working_snapshot(project_root)
+    write_run(work)
+
+    blocks = call_tool_blocks(server, "result_link", {"working_snapshot_id": "agent_001", "run_id": "run_001"})
+
+    links = [block for block in blocks if getattr(block, "type", None) == "resource_link"]
+    assert len(links) == 1
+    assert links[0].mimeType == "application/json"
+    assert str(links[0].uri) == "paleoast://snapshot/agent_001/result/run_001"
+
+    texts = [block for block in blocks if getattr(block, "type", None) == "text"]
+    summary = json.loads(texts[0].text)
+    assert summary["run_id"] == "run_001"
+    assert summary["status"] == "succeeded"
+    assert "data" not in summary
+
+
+def test_artifact_and_result_link_missing_targets_are_errors(server: Any, project_root: Path) -> None:
+    make_working_snapshot(project_root)
+
+    artifact = call_tool_blocks(
+        server, "artifact_link", {"working_snapshot_id": "agent_001", "path": "results/missing.json"}
+    )
+    assert artifact["error"]["code"] == "artifact_not_found"
+
+    result = call_tool_blocks(server, "result_link", {"working_snapshot_id": "agent_001", "run_id": "missing_run"})
+    assert result["error"]["code"] == "result_not_found"
+
+
+def test_wire_link_missing_target_is_error(project_root: Path, sdk_available: None) -> None:
+    async def scenario() -> None:
+        async with wire_session(project_root) as session:
+            result = await session.call_tool(
+                "artifact_link", {"working_snapshot_id": "missing", "path": "results/run.json"}
+            )
+            assert result.isError is True
+            assert result.structuredContent is None
+            text_payloads = [{"error": error_envelope(item.text)} for item in result.content if hasattr(item, "text")]
+            assert text_payloads[0]["error"]["code"] == "snapshot_not_found"
+
+    asyncio.run(scenario())

@@ -46,6 +46,42 @@ _MAX_RESOURCE_ITEMS = 100
 _MAX_RESOURCE_BYTES = 16 * 1024 * 1024
 _CURRENT_PROJECT_ID: ContextVar[str | None] = ContextVar("paleoast_mcp_project_id", default=None)
 
+PROFILE_TOOLS: dict[str, frozenset[str]] = {
+    "core": frozenset(
+        {
+            "project_inspect",
+            "project_validate",
+            "data_summary",
+            "catalog_list",
+            "catalog_describe",
+            "project_list",
+        }
+    ),
+    "analysis": frozenset(
+        {
+            # core
+            "project_inspect",
+            "project_validate",
+            "data_summary",
+            "catalog_list",
+            "catalog_describe",
+            "project_list",
+            # analysis
+            "snapshot_create",
+            "snapshot_work",
+            "analysis_run",
+            "workflow_run",
+            "job_status",
+            "job_cancel",
+            "job_list",
+            "run_list",
+            "result_read",
+            "artifact_read",
+            "analysis_run_wait",
+        }
+    ),
+}
+
 
 class ProjectSummary(TypedDict):
     name: str
@@ -580,9 +616,13 @@ def build_server(
     operations_config: Mapping[str, Any] | None = None,
     protocol_extras: bool = True,
     read_only: bool = False,
+    profile: str = "full",
 ) -> FastMCP:
+    if profile != "full" and profile not in PROFILE_TOOLS:
+        raise AgentError("invalid_profile", f"Unknown tool profile: {profile}")
+
     from mcp.server.fastmcp import FastMCP
-    from mcp.types import ToolAnnotations
+    from mcp.types import ResourceLink, TextContent, ToolAnnotations
 
     root = Path(project_root).resolve() if project_root is not None else None
     server = FastMCP(
@@ -881,6 +921,42 @@ def build_server(
             },
         )
 
+    @tool(read_only=True)
+    @audited("artifact_link")
+    def artifact_link(working_snapshot_id: str, path: str):
+        """Return a text summary and an MCP resource link for a snapshot artifact."""
+        snapshot_root = _snapshot_root(resolve_project(), working_snapshot_id)
+        relative = safe_relative_path(path)
+        target = _checked_project_file(snapshot_root, relative)
+        if not target.is_file():
+            raise AgentError("artifact_not_found", f"Unknown artifact: {relative.as_posix()}")
+        uri = snapshot_resource_uri(f"{working_snapshot_id}/artifact/{quote(relative.as_posix(), safe='')}")
+        summary = {"path": relative.as_posix(), "sha256": _checked_file_hash(target)}
+        return [
+            TextContent(type="text", text=dumps_canonical(summary)),
+            ResourceLink(
+                type="resource_link",
+                uri=uri,
+                name=relative.as_posix(),
+                mimeType="application/octet-stream",
+            ),
+        ]
+
+    @tool(read_only=True)
+    @audited("result_link")
+    def result_link(working_snapshot_id: str, run_id: str):
+        """Return a compact run summary and an MCP resource link for a stored result."""
+        snapshot_root = _snapshot_root(resolve_project(), working_snapshot_id)
+        try:
+            record = _read_result(snapshot_root, run_id)
+        except FileNotFoundError as exc:
+            raise AgentError("result_not_found", f"Unknown run: {run_id}") from exc
+        uri = snapshot_resource_uri(f"{working_snapshot_id}/result/{run_id}")
+        return [
+            TextContent(type="text", text=dumps_canonical(_result_summary(record))),
+            ResourceLink(type="resource_link", uri=uri, name=run_id, mimeType="application/json"),
+        ]
+
     @tool()
     @audited("patch_create")
     def patch_create(base_snapshot_id: str, working_snapshot_id: str, patch_id: str) -> dict[str, Any]:
@@ -1031,6 +1107,11 @@ def build_server(
         register_protocol_extras(server, catalog_service, jobs, lambda: resolve_project())
 
     _install_project_aware_tools(server, tool_scopes)
+    if profile != "full":
+        allowed = PROFILE_TOOLS[profile]
+        for name in tuple(server._tool_manager._tools):
+            if name not in allowed:
+                server._tool_manager._tools.pop(name, None)
     if read_only:
         for name, tool in tuple(server._tool_manager._tools.items()):
             annotations = tool.annotations
@@ -1068,6 +1149,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--rate-limit-burst", type=int, help="HTTP token bucket burst size")
     parser.add_argument("--metrics-path", default="/metrics", help="HTTP metrics route")
     parser.add_argument("--read-only", action="store_true", help="Expose only read-only tools")
+    parser.add_argument(
+        "--profile",
+        default="full",
+        help="Tool profile to expose: core, analysis, or full (default: full)",
+    )
     args = parser.parse_args(argv)
     if args.default_project is not None and args.registry is None:
         parser.error("--default-project requires --registry")
@@ -1121,6 +1207,7 @@ def main(argv: list[str] | None = None) -> int:
         "allow_create": args.allow_create,
         "http_config": http_config,
         "read_only": args.read_only,
+        "profile": args.profile,
     }
     if project_resolver is not None:
         build_options["project_resolver"] = project_resolver
@@ -1133,6 +1220,11 @@ def main(argv: list[str] | None = None) -> int:
                 "MCP support requires the optional agent extra; install paleoast[agent].",
                 file=sys.stderr,
             )
+            return 2
+        raise
+    except AgentError as exc:
+        if exc.code == "invalid_profile":
+            print(dumps_canonical(exc.to_dict()), file=sys.stderr)
             return 2
         raise
     try:
