@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from .analysis import AnalysisService
 from .audit import audited_call
@@ -19,7 +21,7 @@ from .jobs import JobManager, _validated_seed
 from .jsoncodec import loads_strict
 from .matrix_codec import decode_matrix
 from .patches import PatchService
-from .paths import checked_project_path
+from .paths import checked_project_path, safe_relative_path
 from .project import ProjectStore
 from .registry import ProjectRegistry
 from .repro_verify import verify_run
@@ -71,27 +73,27 @@ def build_parser() -> argparse.ArgumentParser:
     project = subparsers.add_parser("project", help="Create, import, inspect, or validate a project")
     project_sub = project.add_subparsers(dest="action", required=True)
     inspect_parser = project_sub.add_parser("inspect", help="Print a compact project summary")
-    inspect_parser.add_argument("--root", type=Path, required=True, help="Project root directory")
+    inspect_parser.add_argument("--root", type=Path, help="Project root directory")
     create_parser = project_sub.add_parser("create", help="Create a project from a PaleoAST matrix JSON file")
-    create_parser.add_argument("--root", type=Path, required=True, help="New project root directory")
+    create_parser.add_argument("--root", type=Path, help="New project root directory")
     create_parser.add_argument("--name", required=True, help="Project name")
     create_parser.add_argument("--matrix", type=Path, required=True, help="PaleoAST matrix JSON file")
     import_parser = project_sub.add_parser(
         "import", help="Alias for project create; name defaults to the directory name"
     )
-    import_parser.add_argument("--root", type=Path, required=True, help="New project root directory")
+    import_parser.add_argument("--root", type=Path, help="New project root directory")
     import_parser.add_argument("--name", default=None, help="Project name (default: root directory name)")
     import_parser.add_argument("--matrix", type=Path, required=True, help="PaleoAST matrix JSON file")
     validate_parser = project_sub.add_parser("validate", help="Validate a project and print its content hash")
-    validate_parser.add_argument("--root", type=Path, required=True, help="Project root directory")
+    validate_parser.add_argument("--root", type=Path, help="Project root directory")
 
     snapshot = subparsers.add_parser("snapshot", help="Create immutable or working snapshots")
     snapshot_sub = snapshot.add_subparsers(dest="action", required=True)
     create = snapshot_sub.add_parser("create", help="Create an immutable base snapshot")
-    create.add_argument("--root", type=Path, required=True, help="Project root directory")
+    create.add_argument("--root", type=Path, help="Project root directory")
     create.add_argument("--id", required=True, help="Snapshot identifier")
     work = snapshot_sub.add_parser("work", help="Create a working copy of a base snapshot")
-    work.add_argument("--root", type=Path, required=True, help="Project root directory")
+    work.add_argument("--root", type=Path, help="Project root directory")
     work.add_argument("--base", required=True, help="Base snapshot identifier")
     work.add_argument("--id", required=True, help="Working snapshot identifier")
 
@@ -104,70 +106,102 @@ def build_parser() -> argparse.ArgumentParser:
     analysis = subparsers.add_parser("analysis", help="Run a typed analysis")
     analysis_sub = analysis.add_subparsers(dest="action", required=True)
     run = analysis_sub.add_parser("run", help="Run one analysis synchronously")
-    run.add_argument("--root", type=Path, required=True, help="Project root directory")
+    run.add_argument("--root", type=Path, help="Project root directory")
     run.add_argument("--work", required=True, help="Working snapshot identifier")
     run.add_argument("--analysis", required=True, help="Analysis name")
-    run.add_argument("--params", default="{}", help="JSON object of analysis parameters")
+    params_source = run.add_mutually_exclusive_group()
+    params_source.add_argument(
+        "--params", default=None, help="JSON object of analysis parameters, or '-' to read stdin"
+    )
+    params_source.add_argument("--params-file", type=Path, default=None, help="File holding the JSON parameters object")
     run.add_argument("--seed", type=int, default=None, help="Optional random seed")
     run.add_argument("--timeout", type=float, default=None, help="Optional positive timeout in seconds")
+    run.add_argument("--compact", action="store_true", help="Return only run_id/analysis/status/summary/warnings/error")
 
     workflow = subparsers.add_parser("workflow", help="Run a data-only workflow recipe")
     workflow_sub = workflow.add_subparsers(dest="action", required=True)
     workflow_run = workflow_sub.add_parser("run", help="Run a workflow recipe synchronously")
-    workflow_run.add_argument("--root", type=Path, required=True, help="Project root directory")
+    workflow_run.add_argument("--root", type=Path, help="Project root directory")
     workflow_run.add_argument("--work", required=True, help="Working snapshot identifier")
     workflow_run.add_argument("--recipe", type=Path, required=True, help="Project-relative recipe JSON path")
     workflow_run.add_argument("--seed", type=int, default=None, help="Optional random seed")
     workflow_run.add_argument("--timeout", type=float, default=None, help="Optional positive timeout in seconds")
+    workflow_run.add_argument(
+        "--compact", action="store_true", help="Return only run_id/analysis/status/summary/warnings/error"
+    )
 
     job = subparsers.add_parser("job", help="Inspect or control persisted analysis jobs")
     job_sub = job.add_subparsers(dest="action", required=True)
     job_list = job_sub.add_parser("list", help="List persisted jobs with pagination")
-    job_list.add_argument("--root", type=Path, required=True, help="Project root directory")
+    job_list.add_argument("--root", type=Path, help="Project root directory")
     job_list.add_argument("--limit", type=int, default=20, help="Page size (1-100)")
     job_list.add_argument("--offset", type=int, default=0, help="Page offset")
     job_status = job_sub.add_parser("status", help="Read one persisted job status")
-    job_status.add_argument("--root", type=Path, required=True, help="Project root directory")
+    job_status.add_argument("--root", type=Path, help="Project root directory")
     job_status.add_argument("--id", required=True, help="Job identifier")
     job_cancel = job_sub.add_parser("cancel", help="Write a cancellation marker for a running job")
-    job_cancel.add_argument("--root", type=Path, required=True, help="Project root directory")
+    job_cancel.add_argument("--root", type=Path, help="Project root directory")
     job_cancel.add_argument("--id", required=True, help="Job identifier")
     job_wait = job_sub.add_parser("wait", help="Wait for a persisted job to reach a terminal state")
-    job_wait.add_argument("--root", type=Path, required=True, help="Project root directory")
+    job_wait.add_argument("--root", type=Path, help="Project root directory")
     job_wait.add_argument("--id", required=True, help="Job identifier")
     job_wait.add_argument("--timeout", type=float, default=None, help="Optional positive wait timeout in seconds")
 
     patch = subparsers.add_parser("patch", help="Create, preview, or request approval for a patch")
     patch_sub = patch.add_subparsers(dest="action", required=True)
     patch_create = patch_sub.add_parser("create", help="Create a patch from two snapshots")
-    patch_create.add_argument("--root", type=Path, required=True, help="Project root directory")
+    patch_create.add_argument("--root", type=Path, help="Project root directory")
     patch_create.add_argument("--base", required=True, help="Base snapshot identifier")
     patch_create.add_argument("--work", required=True, help="Working snapshot identifier")
     patch_create.add_argument("--id", required=True, help="Patch identifier")
     patch_preview = patch_sub.add_parser("preview", help="Preview patch operations and run summaries")
-    patch_preview.add_argument("--root", type=Path, required=True, help="Project root directory")
+    patch_preview.add_argument("--root", type=Path, help="Project root directory")
     patch_preview.add_argument("--id", required=True, help="Patch identifier")
     patch_apply = patch_sub.add_parser("request-apply", help="Ask the running GUI to approve applying a patch")
-    patch_apply.add_argument("--root", type=Path, required=True, help="Project root directory")
+    patch_apply.add_argument("--root", type=Path, help="Project root directory")
     patch_apply.add_argument("--id", required=True, help="Patch identifier")
     patch_rollback = patch_sub.add_parser(
         "request-rollback", help="Ask the running GUI to approve rolling back a patch"
     )
-    patch_rollback.add_argument("--root", type=Path, required=True, help="Project root directory")
+    patch_rollback.add_argument("--root", type=Path, help="Project root directory")
     patch_rollback.add_argument("--id", required=True, help="Patch identifier")
 
     approval = subparsers.add_parser("approval", help="Query a GUI approval request")
     approval_sub = approval.add_subparsers(dest="action", required=True)
     approval_status = approval_sub.add_parser("status", help="Print the current approval status")
-    approval_status.add_argument("--root", type=Path, required=True, help="Project root directory")
+    approval_status.add_argument("--root", type=Path, help="Project root directory")
     approval_status.add_argument("--id", required=True, help="Approval identifier")
+    approval_wait = approval_sub.add_parser("wait", help="Wait for a GUI approval decision")
+    approval_wait.add_argument("--root", type=Path, help="Project root directory")
+    approval_wait.add_argument("--id", required=True, help="Approval identifier")
+    approval_wait.add_argument("--timeout", type=float, default=None, help="Optional positive wait timeout in seconds")
+
+    run = subparsers.add_parser("run", help="List or read stored run records")
+    run_sub = run.add_subparsers(dest="action", required=True)
+    run_list = run_sub.add_parser("list", help="List run records with pagination")
+    run_list.add_argument("--root", type=Path, help="Project root directory")
+    run_list.add_argument("--limit", type=int, default=20, help="Page size (1-100)")
+    run_list.add_argument("--offset", type=int, default=0, help="Page offset")
+    run_read = run_sub.add_parser("read", help="Read one full run record")
+    run_read.add_argument("--root", type=Path, help="Project root directory")
+    run_read.add_argument("--run", required=True, help="Run identifier")
+    run_read.add_argument(
+        "--compact", action="store_true", help="Return only run_id/analysis/status/summary/warnings/error"
+    )
+
+    artifact = subparsers.add_parser("artifact", help="Read an artifact descriptor from a working snapshot")
+    artifact_sub = artifact.add_subparsers(dest="action", required=True)
+    artifact_read = artifact_sub.add_parser("read", help="Return artifact path, sha256, and resource URI")
+    artifact_read.add_argument("--root", type=Path, help="Project root directory")
+    artifact_read.add_argument("--work", required=True, help="Working snapshot identifier")
+    artifact_read.add_argument("--path", required=True, help="Project-relative artifact path")
 
     registry = subparsers.add_parser("registry", help="Manage the standalone multi-project registry")
     registry_sub = registry.add_subparsers(dest="action", required=True)
     registry_add = registry_sub.add_parser("add", help="Register an existing project root")
     registry_add.add_argument("--registry", type=Path, required=True, help="Registry JSON file")
     registry_add.add_argument("--id", required=True, help="Project identifier")
-    registry_add.add_argument("--root", type=Path, required=True, help="Existing project root")
+    registry_add.add_argument("--root", type=Path, help="Existing project root")
     registry_add.add_argument("--name", default=None, help="Display name (default: project id)")
     registry_remove = registry_sub.add_parser("remove", help="Remove a project from the registry")
     registry_remove.add_argument("--registry", type=Path, required=True, help="Registry JSON file")
@@ -181,7 +215,7 @@ def build_parser() -> argparse.ArgumentParser:
     repro = subparsers.add_parser("repro", help="Verify reproducibility or export an environment lock")
     repro_sub = repro.add_subparsers(dest="action", required=True)
     repro_verify = repro_sub.add_parser("verify", help="Compare a run with a baseline run")
-    repro_verify.add_argument("--root", type=Path, required=True, help="Project root directory")
+    repro_verify.add_argument("--root", type=Path, help="Project root directory")
     repro_verify.add_argument("--run", required=True, help="Run identifier to verify")
     repro_verify.add_argument("--baseline", required=True, help="Baseline run identifier")
     repro_verify.add_argument("--rtol", type=float, default=1e-7, help="Relative numeric tolerance")
@@ -244,12 +278,38 @@ def _create_project(root: Path, name: str | None, matrix_path: Path) -> dict[str
     return {**store.summary(), "hash": store.hash()}
 
 
+_TERMINAL_JOB_STATES = ("succeeded", "failed", "cancelled")
+# Exponential backoff for job/approval polling: 0.05, 0.1, 0.2, 0.4, 0.8, then 1.0
+# forever. A fixed 50 Hz loop burned CPU while a long job ran.
+_BACKOFF_DELAYS = (0.05, 0.1, 0.2, 0.4, 0.8)
+_MAX_BACKOFF_DELAY = 1.0
+# Terminal GUI approval decisions. "rolled_back" is the success state for a
+# rollback approval (views/agent_bridge.py), so it ends the wait too.
+_TERMINAL_APPROVAL_STATES = ("applied", "rolled_back", "rejected", "failed")
+
+
+def _backoff_delay(index: int) -> float:
+    if index < len(_BACKOFF_DELAYS):
+        return _BACKOFF_DELAYS[index]
+    return _MAX_BACKOFF_DELAY
+
+
+def _sleep_before_next_poll(delay: float, deadline: float | None) -> None:
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        delay = min(delay, remaining)
+    time.sleep(delay)
+
+
 def _wait_for_stored_job(store: JobStore, job_id: str, timeout_s: float | None) -> dict[str, Any]:
     timeout_s = JobManager._validated_timeout(timeout_s)
     deadline = None if timeout_s is None else time.monotonic() + timeout_s
+    index = 0
     while True:
         status = store.get(job_id)
-        if status.get("status") in {"succeeded", "failed", "cancelled"}:
+        if status.get("status") in _TERMINAL_JOB_STATES:
             return status
         if deadline is not None and time.monotonic() >= deadline:
             raise AgentError(
@@ -258,7 +318,8 @@ def _wait_for_stored_job(store: JobStore, job_id: str, timeout_s: float | None) 
                 {"job_id": job_id, "timeout_s": timeout_s},
                 retryable=True,
             )
-        time.sleep(0.02)
+        _sleep_before_next_poll(_backoff_delay(index), deadline)
+        index += 1
 
 
 def _job_result(status: dict[str, Any]) -> dict[str, Any]:
@@ -274,6 +335,137 @@ def _job_result(status: dict[str, Any]) -> dict[str, Any]:
     if status.get("status") == "cancelled":
         raise AgentError("job_cancelled", "Job was cancelled")
     return status
+
+
+_PROJECT_ROOT_ENV = "PALEOAST_PROJECT_ROOT"
+
+
+def _resolve_root(args: argparse.Namespace) -> Path:
+    """Return the project root: --root wins, then PALEOAST_PROJECT_ROOT."""
+    root = getattr(args, "root", None)
+    if root is None:
+        configured = os.environ.get(_PROJECT_ROOT_ENV)
+        if configured:
+            root = Path(configured)
+    if root is None:
+        raise AgentError(
+            "project_not_found",
+            f"A project root is required: pass --root or set {_PROJECT_ROOT_ENV}",
+        )
+    return root
+
+
+def _read_params(args: argparse.Namespace) -> str:
+    """Return the raw JSON parameters text from --params, --params-file, or stdin."""
+    if args.params_file is not None:
+        try:
+            return args.params_file.read_text(encoding="utf-8")
+        except FileNotFoundError as exc:
+            raise AgentError("invalid_arguments", f"Parameters file does not exist: {args.params_file}") from exc
+        except (OSError, UnicodeError) as exc:
+            raise AgentError("invalid_arguments", f"Parameters file cannot be read: {args.params_file}") from exc
+    if args.params == "-":
+        return sys.stdin.read()
+    if args.params is not None:
+        return args.params
+    return "{}"
+
+
+def _compact_record(record: dict[str, Any]) -> dict[str, Any]:
+    from .mcp import _result_summary
+
+    return _result_summary(record)
+
+
+def _run_list(root: Path, limit: int, offset: int) -> dict[str, Any]:
+    from .mcp import _checked_run_result_path, _pagination, _result_record
+
+    limit, offset = _pagination(limit, offset)
+    paths = sorted((root / "results").glob("*.json"))
+    items: list[dict[str, Any]] = []
+    for path in paths[offset : offset + limit]:
+        target = _checked_run_result_path(root, path)
+        try:
+            record = _result_record(target)
+        except FileNotFoundError as exc:
+            raise AgentError("invalid_run_record", f"Run result could not be read: {path.name}") from exc
+        except AgentError as exc:
+            if exc.code == "resource_io_error":
+                raise AgentError("invalid_run_record", f"Run result could not be read: {path.name}") from exc
+            raise
+        if isinstance(record, dict):
+            items.append(_compact_record(record))
+        else:
+            items.append(
+                {
+                    "run_id": path.stem,
+                    "analysis": "unknown",
+                    "status": "invalid",
+                    "summary": "Invalid run record",
+                    "warnings": [],
+                    "error": {
+                        "code": "invalid_run_record",
+                        "message": "Stored run record is not an object",
+                    },
+                }
+            )
+    total = len(paths)
+    return {
+        "items": items,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "next_offset": offset + limit if offset + limit < total else None,
+    }
+
+
+def _run_read(root: Path, run_id: str) -> dict[str, Any]:
+    from .mcp import _read_result
+
+    try:
+        return _read_result(root, run_id)
+    except FileNotFoundError as exc:
+        # The results directory itself may not exist yet.
+        raise AgentError("run_not_found", f"Unknown run: {run_id}") from exc
+    except AgentError as exc:
+        if exc.code == "result_not_found":
+            raise AgentError("run_not_found", str(exc.message)) from exc
+        raise
+
+
+def _artifact_read(root: Path, working_id: str, path: str) -> dict[str, Any]:
+    from .mcp import _checked_file_hash, _checked_project_file, _snapshot_root
+
+    snapshot_root = _snapshot_root(root, working_id)
+    relative = safe_relative_path(path)
+    target = _checked_project_file(snapshot_root, relative)
+    if not target.is_file():
+        raise AgentError("artifact_not_found", f"Unknown artifact: {relative.as_posix()}")
+    return {
+        "path": relative.as_posix(),
+        "sha256": _checked_file_hash(target),
+        "resource": f"paleoast://snapshot/{working_id}/artifact/{quote(relative.as_posix(), safe='')}",
+    }
+
+
+def _approval_wait(root: Path, approval_id: str, timeout_s: float | None) -> dict[str, Any]:
+    timeout_s = JobManager._validated_timeout(timeout_s)
+    deadline = None if timeout_s is None else time.monotonic() + timeout_s
+    client = BridgeClient(root)
+    index = 0
+    while True:
+        status = client.request("approval_status", {"approval_id": approval_id})
+        if status.get("status") in _TERMINAL_APPROVAL_STATES:
+            return status
+        if deadline is not None and time.monotonic() >= deadline:
+            raise AgentError(
+                "approval_wait_timeout",
+                f"Approval did not complete within {timeout_s} seconds",
+                {"approval_id": approval_id, "timeout_s": timeout_s},
+                retryable=True,
+            )
+        _sleep_before_next_poll(_backoff_delay(index), deadline)
+        index += 1
 
 
 def _dispatch(args: argparse.Namespace) -> Any:
@@ -294,16 +486,17 @@ def _dispatch(args: argparse.Namespace) -> Any:
     if args.command == "catalog" and args.action == "describe":
         return CatalogService().describe(args.name)
     if args.command == "analysis" and args.action == "run":
-        params = loads_strict(args.params)
+        params = loads_strict(_read_params(args))
         seed = _validated_seed(args.seed)
         working = _working_snapshot(args.root, args.work)
         if args.timeout is None:
-            record = AnalysisService().run(working, args.analysis, params, seed)
-            return record.to_dict()
+            result = AnalysisService().run(working, args.analysis, params, seed).to_dict()
+            return _compact_record(result) if args.compact else result
         with JobManager(args.root, recover_interrupted=False) as manager:
             job_id = manager.submit(args.work, args.analysis, params, seed, timeout_s=args.timeout)
             status = _job_result(manager.wait(job_id))
-        return status["record"]
+        record = status["record"]
+        return _compact_record(record) if args.compact else record
     if args.command == "workflow" and args.action == "run":
         working = _working_snapshot(args.root, args.work)
         recipe_path = checked_project_path(working, args.recipe)
@@ -322,12 +515,13 @@ def _dispatch(args: argparse.Namespace) -> Any:
         recorded_seed = recipe.get("seed")
         seed = _validated_seed(args.seed if args.seed is not None else recorded_seed)
         if args.timeout is None:
-            records = AnalysisService().run_workflow(working, recipe["steps"], seed)
-            return [record.to_dict() for record in records]
+            results = [record.to_dict() for record in AnalysisService().run_workflow(working, recipe["steps"], seed)]
+            return [_compact_record(item) for item in results] if args.compact else results
         with JobManager(args.root, recover_interrupted=False) as manager:
             job_id = manager.submit_workflow(args.work, recipe["steps"], seed, timeout_s=args.timeout)
             status = _job_result(manager.wait(job_id))
-        return status["records"]
+        records = status["records"]
+        return [_compact_record(item) for item in records] if args.compact else records
     if args.command == "job":
         store = JobStore(args.root)
         if args.action == "list":
@@ -351,6 +545,15 @@ def _dispatch(args: argparse.Namespace) -> Any:
         return BridgeClient(args.root).request("request_rollback_patch", {"patch_id": args.id})
     if args.command == "approval" and args.action == "status":
         return BridgeClient(args.root).request("approval_status", {"approval_id": args.id})
+    if args.command == "approval" and args.action == "wait":
+        return _approval_wait(args.root, args.id, args.timeout)
+    if args.command == "run" and args.action == "list":
+        return _run_list(args.root, args.limit, args.offset)
+    if args.command == "run" and args.action == "read":
+        record = _run_read(args.root, args.run)
+        return _compact_record(record) if args.compact else record
+    if args.command == "artifact" and args.action == "read":
+        return _artifact_read(args.root, args.work, args.path)
     if args.command == "repro":
         if args.action == "verify":
             return verify_run(args.root, args.run, args.baseline, rtol=args.rtol, atol=args.atol)
@@ -418,6 +621,8 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"name": "paleoast-agent", "version": _package_version()}, sort_keys=True))
             return 0
         args = build_parser().parse_args(arguments)
+        if hasattr(args, "root"):
+            args.root = _resolve_root(args)
         _require_existing_project_root(args)
         if args.command in {"catalog", "registry", "setup", "doctor", "verify-client"} or (
             args.command == "repro" and args.action == "export-lock"

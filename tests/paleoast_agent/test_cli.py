@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import io
 import json
 import subprocess
 import sys
@@ -267,7 +269,7 @@ def test_unknown_analysis_uses_argument_exit_code(tmp_path, capsys):
     "argv",
     [
         [],
-        ["project", "inspect"],
+        ["project", "inspect", "--unknown-flag"],
         ["analysis", "run", "--root", "somewhere", "--work", "agent_001", "--analysis", "pca", "--seed", "later"],
         ["exec", "print('not allowed')"],
     ],
@@ -675,3 +677,418 @@ def test_cli_version_emits_json(capsys):
     payload = json.loads(streams.out)
     assert payload["name"] == "paleoast-agent"
     assert isinstance(payload["version"], str)
+
+
+COMPACT_FIELDS = {"run_id", "analysis", "status", "summary", "warnings", "error"}
+
+
+def write_run(root: Path, run_id: str, **overrides):
+    record = {
+        "run_id": run_id,
+        "analysis": "pca",
+        "status": "succeeded",
+        "summary": "PCA complete",
+        "warnings": [],
+        "error": None,
+        "data": {"scores": [[1.0, 2.0]]},
+        "params": {"n_components": 2},
+        "seed": 7,
+    }
+    record.update(overrides)
+    (root / "results").mkdir(parents=True, exist_ok=True)
+    (root / "results" / f"{run_id}.json").write_text(json.dumps(record), encoding="utf-8")
+    return record
+
+
+class FakeClock:
+    """Deterministic monotonic clock so backoff tests never really sleep."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+        self.sleeps: list[float] = []
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+def test_run_list_paginates_and_reports_next_offset(tmp_path, capsys):
+    root = make_project(tmp_path)
+    for index in range(3):
+        write_run(root, f"run_{index}")
+
+    exit_code = main(["run", "list", "--root", str(root), "--limit", "2", "--offset", "0"])
+
+    assert exit_code == 0
+    streams = capsys.readouterr()
+    assert streams.err == ""
+    payload = json.loads(streams.out)
+    assert payload["total"] == 3
+    assert payload["limit"] == 2
+    assert payload["offset"] == 0
+    assert payload["next_offset"] == 2
+    assert [item["run_id"] for item in payload["items"]] == ["run_0", "run_1"]
+    assert all(set(item) == COMPACT_FIELDS for item in payload["items"])
+
+
+def test_run_list_reports_null_next_offset_on_last_page(tmp_path, capsys):
+    root = make_project(tmp_path)
+    write_run(root, "run_001")
+
+    assert main(["run", "list", "--root", str(root), "--limit", "5"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+
+    assert payload["total"] == 1
+    assert payload["next_offset"] is None
+
+
+def test_run_read_returns_full_record(tmp_path, capsys):
+    root = make_project(tmp_path)
+    record = write_run(root, "run_001")
+
+    assert main(["run", "read", "--root", str(root), "--run", "run_001"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+
+    assert payload == record
+
+
+def test_run_read_missing_run_uses_run_not_found(tmp_path, capsys):
+    root = make_project(tmp_path)
+
+    assert main(["run", "read", "--root", str(root), "--run", "missing"]) == 2
+    assert_typed_error(capsys, "run_not_found")
+
+
+def test_artifact_read_returns_path_sha256_and_resource(tmp_path, capsys):
+    work = make_working_project(tmp_path)
+    root = work.parent.parent
+    artifact = work / "figures" / "probe.txt"
+    artifact.parent.mkdir(parents=True, exist_ok=True)
+    artifact.write_text("hello", encoding="utf-8")
+
+    exit_code = main(["artifact", "read", "--root", str(root), "--work", "agent_001", "--path", "figures/probe.txt"])
+
+    assert exit_code == 0
+    streams = capsys.readouterr()
+    assert streams.err == ""
+    payload = json.loads(streams.out)
+    assert payload["path"] == "figures/probe.txt"
+    assert payload["sha256"] == hashlib.sha256(b"hello").hexdigest()
+    assert payload["resource"] == "paleoast://snapshot/agent_001/artifact/figures%2Fprobe.txt"
+
+
+def test_artifact_read_rejects_path_escape(tmp_path, capsys):
+    work = make_working_project(tmp_path)
+    root = work.parent.parent
+
+    exit_code = main(["artifact", "read", "--root", str(root), "--work", "agent_001", "--path", "../outside.txt"])
+
+    assert exit_code == 2
+    assert_typed_error(capsys, "path_escape")
+
+
+def test_artifact_read_missing_artifact_uses_artifact_not_found(tmp_path, capsys):
+    work = make_working_project(tmp_path)
+    root = work.parent.parent
+
+    exit_code = main(["artifact", "read", "--root", str(root), "--work", "agent_001", "--path", "figures/missing.txt"])
+
+    assert exit_code == 2
+    assert_typed_error(capsys, "artifact_not_found")
+
+
+def test_approval_wait_returns_terminal_status(tmp_path, capsys, monkeypatch):
+    root = make_project(tmp_path)
+    calls = []
+
+    class FakeBridgeClient:
+        def __init__(self, project_root):
+            calls.append(("root", project_root))
+
+        def request(self, method, params):
+            calls.append((method, params))
+            return {"approval_id": params["approval_id"], "status": "applied"}
+
+    monkeypatch.setattr(cli, "BridgeClient", FakeBridgeClient)
+
+    exit_code = main(["approval", "wait", "--root", str(root), "--id", "approval_001"])
+
+    assert exit_code == 0
+    streams = capsys.readouterr()
+    assert streams.err == ""
+    payload = json.loads(streams.out)
+    assert payload["status"] == "applied"
+    assert calls == [("root", root), ("approval_status", {"approval_id": "approval_001"})]
+
+
+def test_approval_wait_missing_approval_uses_approval_not_found(tmp_path, capsys, monkeypatch):
+    root = make_project(tmp_path)
+
+    class FakeBridgeClient:
+        def __init__(self, project_root):
+            pass
+
+        def request(self, method, params):
+            raise AgentError("approval_not_found", "Unknown approval")
+
+    monkeypatch.setattr(cli, "BridgeClient", FakeBridgeClient)
+
+    assert main(["approval", "wait", "--root", str(root), "--id", "approval_404"]) == 2
+    assert_typed_error(capsys, "approval_not_found")
+
+
+def test_approval_wait_timeout_uses_approval_wait_timeout(tmp_path, capsys, monkeypatch):
+    root = make_project(tmp_path)
+    clock = FakeClock()
+
+    class FakeBridgeClient:
+        def __init__(self, project_root):
+            pass
+
+        def request(self, method, params):
+            return {"approval_id": params["approval_id"], "status": "pending"}
+
+    monkeypatch.setattr(cli, "BridgeClient", FakeBridgeClient)
+    monkeypatch.setattr(cli, "time", clock)
+
+    exit_code = main(["approval", "wait", "--root", str(root), "--id", "approval_001", "--timeout", "0.25"])
+
+    assert exit_code == 1
+    assert_typed_error(capsys, "approval_wait_timeout")
+    assert sum(clock.sleeps) == pytest.approx(0.25, abs=1e-6)
+
+
+def test_run_read_compact_projection(tmp_path, capsys):
+    root = make_project(tmp_path)
+    write_run(root, "run_001")
+
+    assert main(["run", "read", "--root", str(root), "--run", "run_001", "--compact"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+
+    assert set(payload) == COMPACT_FIELDS
+    assert "data" not in payload
+    assert "seed" not in payload
+
+
+def test_analysis_run_compact_projection(tmp_path, capsys):
+    work = make_working_project(tmp_path)
+
+    exit_code = main(
+        [
+            "analysis",
+            "run",
+            "--root",
+            str(work.parent.parent),
+            "--work",
+            "agent_001",
+            "--analysis",
+            "pca",
+            "--params",
+            '{"n_components": 1}',
+            "--compact",
+        ]
+    )
+
+    assert exit_code == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert set(payload) == COMPACT_FIELDS
+    assert "data" not in payload
+    assert "seed" not in payload
+
+
+def test_workflow_run_compact_projection(tmp_path, capsys):
+    work = make_working_project(tmp_path)
+    recipe_path = work / "workflows" / "custom.json"
+    recipe_path.write_text(
+        json.dumps({"steps": [{"analysis": "pca", "params": {"n_components": 1}}]}),
+        encoding="utf-8",
+    )
+
+    exit_code = main(
+        [
+            "workflow",
+            "run",
+            "--root",
+            str(work.parent.parent),
+            "--work",
+            "agent_001",
+            "--recipe",
+            "workflows/custom.json",
+            "--compact",
+        ]
+    )
+
+    assert exit_code == 0
+    records = json.loads(capsys.readouterr().out)
+    assert records
+    assert all(set(record) == COMPACT_FIELDS for record in records)
+
+
+def test_analysis_run_reads_params_from_file(tmp_path, capsys):
+    work = make_working_project(tmp_path)
+    params_path = tmp_path / "params.json"
+    params_path.write_text('{"n_components": 1}', encoding="utf-8")
+
+    exit_code = main(
+        [
+            "analysis",
+            "run",
+            "--root",
+            str(work.parent.parent),
+            "--work",
+            "agent_001",
+            "--analysis",
+            "pca",
+            "--params-file",
+            str(params_path),
+        ]
+    )
+
+    assert exit_code == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["params"] == {"n_components": 1}
+
+
+def test_analysis_run_params_dash_reads_stdin(tmp_path, capsys, monkeypatch):
+    work = make_working_project(tmp_path)
+    monkeypatch.setattr(sys, "stdin", io.StringIO('{"n_components": 1}'))
+
+    exit_code = main(
+        [
+            "analysis",
+            "run",
+            "--root",
+            str(work.parent.parent),
+            "--work",
+            "agent_001",
+            "--analysis",
+            "pca",
+            "--params",
+            "-",
+        ]
+    )
+
+    assert exit_code == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["params"] == {"n_components": 1}
+
+
+def test_analysis_run_rejects_params_and_params_file_together(tmp_path, capsys):
+    work = make_working_project(tmp_path)
+    params_path = tmp_path / "params.json"
+    params_path.write_text("{}", encoding="utf-8")
+
+    exit_code = main(
+        [
+            "analysis",
+            "run",
+            "--root",
+            str(work.parent.parent),
+            "--work",
+            "agent_001",
+            "--analysis",
+            "pca",
+            "--params",
+            "{}",
+            "--params-file",
+            str(params_path),
+        ]
+    )
+
+    assert exit_code == 2
+    assert_typed_error(capsys, "invalid_arguments")
+
+
+def test_analysis_run_params_file_invalid_json_uses_invalid_json(tmp_path, capsys):
+    work = make_working_project(tmp_path)
+    params_path = tmp_path / "params.json"
+    params_path.write_text("{", encoding="utf-8")
+
+    exit_code = main(
+        [
+            "analysis",
+            "run",
+            "--root",
+            str(work.parent.parent),
+            "--work",
+            "agent_001",
+            "--analysis",
+            "pca",
+            "--params-file",
+            str(params_path),
+        ]
+    )
+
+    assert exit_code == 2
+    assert_typed_error(capsys, "invalid_json")
+
+
+def test_project_root_env_is_used_when_root_omitted(tmp_path, capsys, monkeypatch):
+    root = make_project(tmp_path)
+    monkeypatch.setenv("PALEOAST_PROJECT_ROOT", str(root))
+
+    assert main(["project", "inspect"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+
+    assert payload["name"] == "demo"
+
+
+def test_root_argument_wins_over_env(tmp_path, capsys, monkeypatch):
+    env_root = tmp_path / "envproj"
+    ProjectStore(env_root).create(name="envproj", matrix=DataMatrix([[2.0]], col_labels=["x"]))
+    explicit = tmp_path / "explicit"
+    ProjectStore(explicit).create(name="explicit", matrix=DataMatrix([[1.0]], col_labels=["x"]))
+    monkeypatch.setenv("PALEOAST_PROJECT_ROOT", str(env_root))
+
+    assert main(["project", "inspect", "--root", str(explicit)]) == 0
+    payload = json.loads(capsys.readouterr().out)
+
+    assert payload["name"] == "explicit"
+
+
+def test_missing_root_uses_project_not_found(tmp_path, capsys, monkeypatch):
+    monkeypatch.delenv("PALEOAST_PROJECT_ROOT", raising=False)
+
+    assert main(["project", "inspect"]) == 2
+    assert_typed_error(capsys, "project_not_found")
+
+
+def test_job_wait_uses_exponential_backoff_and_caps_at_one_second(monkeypatch):
+    clock = FakeClock()
+    monkeypatch.setattr(cli, "time", clock)
+
+    class FakeStore:
+        def __init__(self, running_polls: int) -> None:
+            self.running_polls = running_polls
+            self.calls = 0
+
+        def get(self, job_id):
+            self.calls += 1
+            if self.calls <= self.running_polls:
+                return {"job_id": job_id, "status": "running"}
+            return {"job_id": job_id, "status": "succeeded"}
+
+    store = FakeStore(running_polls=7)
+    status = cli._wait_for_stored_job(store, "job-1", None)
+
+    assert status["status"] == "succeeded"
+    assert store.calls == 8
+    assert clock.sleeps == [0.05, 0.1, 0.2, 0.4, 0.8, 1.0, 1.0]
+
+
+def test_job_wait_timeout_respects_deadline(monkeypatch):
+    clock = FakeClock()
+    monkeypatch.setattr(cli, "time", clock)
+
+    class FakeStore:
+        def get(self, job_id):
+            return {"job_id": job_id, "status": "running"}
+
+    with pytest.raises(AgentError) as caught:
+        cli._wait_for_stored_job(FakeStore(), "job-1", 0.25)
+
+    assert caught.value.code == "job_wait_timeout"
+    assert sum(clock.sleeps) == pytest.approx(0.25, abs=1e-6)
