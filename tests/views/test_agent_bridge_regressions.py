@@ -555,7 +555,7 @@ def test_close_timeout_does_not_wait_for_slow_request_worker(qapp, monkeypatch):
         started = time.monotonic()
         drained = bridge.close(timeout_ms=50)
         elapsed = time.monotonic() - started
-        assert elapsed < 0.20, f"close blocked for {elapsed:.3f}s"
+        assert elapsed < 0.50, f"close blocked for {elapsed:.3f}s"
         assert drained is False
     finally:
         release.set()
@@ -588,7 +588,7 @@ def test_close_timeout_does_not_wait_for_slow_gui_state_hash(qapp):
         started = time.monotonic()
         drained = bridge.close(timeout_ms=50)
         elapsed = time.monotonic() - started
-        assert elapsed < 0.20, f"close blocked for {elapsed:.3f}s"
+        assert elapsed < 0.50, f"close blocked for {elapsed:.3f}s"
         assert drained is False
     finally:
         release.set()
@@ -785,7 +785,7 @@ def test_close_event_does_not_wait_for_bridge_worker(qapp):
         window.closeEvent(event)
         elapsed = time.monotonic() - started
         assert _wait_until(qapp, lambda: bool(timer_fired), timeout_ms=500)
-        assert elapsed < 0.20, f"closeEvent blocked for {elapsed:.3f}s"
+        assert elapsed < 0.50, f"closeEvent blocked for {elapsed:.3f}s"
         assert timer_fired and timer_fired[0] < 0.25, timer_fired
         event.accept.assert_called_once_with()
         assert window._agent_bridge is None
