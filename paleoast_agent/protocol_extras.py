@@ -10,8 +10,11 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Annotated, Any
 
+from typing_extensions import TypedDict
+
 from .audit import _record_best_effort
 from .errors import AgentError
+from .jsoncodec import dumps_canonical
 from .paths import checked_project_path
 from .project import ProjectStore
 from .snapshots import checked_identifier
@@ -22,6 +25,32 @@ _MAX_COMPLETIONS = 100
 _DEFAULT_WAIT_TIMEOUT_S = 300.0
 _MIN_POLL_INTERVAL_S = 0.01
 _MAX_POLL_INTERVAL_S = 5.0
+
+
+class JobStatus(TypedDict, total=False):
+    job_id: str | None
+    status: str | None
+    progress: float | None
+    message: str | None
+    created_at: float | None
+    started_at: float | None
+    finished_at: float | None
+    project_root: str | None
+    error: dict[str, Any] | None
+    record: dict[str, Any] | None
+    records: list[dict[str, Any]] | None
+
+
+class RootsList(TypedDict):
+    roots: list[dict[str, Any]]
+
+
+class PlanResult(TypedDict):
+    plan: str
+    model: str
+    stop_reason: str | None
+
+
 _SNAPSHOT_TEMPLATES = frozenset(
     {
         "paleoast://snapshot/{snapshot_id}/results",
@@ -60,9 +89,32 @@ def _typed_tool_errors(func: Callable[..., Any]) -> Callable[..., Any]:
         try:
             return await func(*args, **kwargs)
         except AgentError as exc:
-            return {"error": exc.to_dict()}
+            from mcp.server.fastmcp.exceptions import ToolError
+
+            raise ToolError(dumps_canonical(exc.to_dict())) from exc
 
     return wrapper
+
+
+def _agent_error_from_tool_error(exc: Any) -> AgentError:
+    # A delegated tool reports its typed error as a ToolError whose message is
+    # canonical JSON.  Preserve the original code instead of collapsing every
+    # failure into a generic "unavailable".
+    message = str(exc)
+    start = message.find("{")
+    if start >= 0:
+        try:
+            payload = json.loads(message[start:])
+        except json.JSONDecodeError:
+            payload = None
+        if isinstance(payload, dict) and isinstance(payload.get("code"), str):
+            details = payload.get("details")
+            return AgentError(
+                payload["code"],
+                str(payload.get("message") or "Delegated tool failed"),
+                details if isinstance(details, dict) else {},
+            )
+    return AgentError("project_creation_unavailable", "Existing project_create tool is unavailable")
 
 
 def _checked_run_id(value: str) -> str:
@@ -73,6 +125,10 @@ def _checked_run_id(value: str) -> str:
 
 def _compact_job_status(status: dict[str, Any]) -> dict[str, Any]:
     compact = dict(status)
+    # JobManager.cancel returns the internal result slot alongside the status
+    # fields; job_status does not.  Dropping it keeps the two tools comparable.
+    compact.pop("result", None)
+    compact.setdefault("project_root", None)
     record = compact.get("record")
     if isinstance(record, dict):
         compact["record"] = {key: value for key, value in record.items() if key != "data"}
@@ -298,7 +354,7 @@ def register_protocol_extras(
         job_id: str,
         timeout_s: Annotated[float | None, Field(strict=True), BeforeValidator(_bool_to_nan)] = _DEFAULT_WAIT_TIMEOUT_S,
         poll_interval_s: Annotated[float, Field(strict=True), BeforeValidator(_bool_to_nan)] = 0.1,
-    ) -> dict[str, Any]:
+    ) -> JobStatus:
         """Wait for an analysis job while reporting MCP progress notifications."""
         timeout_s, poll_interval_s = _validated_wait_options(timeout_s, poll_interval_s)
         deadline = None if timeout_s is None else time.monotonic() + timeout_s
@@ -348,7 +404,7 @@ def register_protocol_extras(
         )
     )
     @_typed_tool_errors
-    async def client_roots(ctx: Context) -> dict[str, Any]:
+    async def client_roots(ctx: Context) -> RootsList:
         """List roots advertised by the connected MCP client."""
         _require_client_capability(ctx, "roots", ClientCapabilities(roots=RootsCapability()))
         try:
@@ -372,7 +428,7 @@ def register_protocol_extras(
         analysis: str | None = None,
         working_snapshot_id: str | None = None,
         max_tokens: Annotated[str, PlainValidator(_preserve_value), WithJsonSchema({"type": "integer"})] = 1024,
-    ) -> dict[str, Any]:
+    ) -> PlanResult:
         """Ask the connected client to sample an analysis plan from typed metadata."""
         root = Path(project_root_provider())
         audit_status = "failed"
@@ -476,7 +532,7 @@ def register_protocol_extras(
             try:
                 result = await ctx.fastmcp.call_tool("project_create", {"name": name, "matrix": matrix})
             except ToolError as exc:
-                raise AgentError("project_creation_unavailable", "Existing project_create tool is unavailable") from exc
+                raise _agent_error_from_tool_error(exc) from exc
             payload = _project_create_payload(result)
             if "error" in payload:
                 error = payload["error"]

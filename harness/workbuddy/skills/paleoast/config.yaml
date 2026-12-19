@@ -1,0 +1,10 @@
+name: paleoast
+version: 0.1.0
+description: Run PaleoAST paleontological analyses through MCP and approve patches in the desktop app.
+triggers:
+  - "PaleoAST"
+  - "古生物学统计分析"
+  - "PCA"
+  - "PCoA"
+  - "NMDS"
+category: productivity

@@ -4,6 +4,29 @@ All notable changes to PaleoAST will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+## [Unreleased]
+
+### Added
+- **Harness integration** -- `paleoast-agent setup` writes Claude Code,
+  Codex, WorkBuddy Code IDE, and MiniMax Code configs; `paleoast-agent
+  doctor` checks the installation and every client entry. Ready-to-adapt
+  configs, plugin manifests, and skills live in `harness/`; the guide is
+  `docs/harnesses.md`.
+- **Connect an existing Agent project** -- **File > Connect Agent Project...**
+  loads a project created by the CLI or MCP and binds the Bridge, so its
+  patches can be approved in the GUI.
+- **Read-only MCP mode** -- `paleoast-agent-mcp --read-only` exposes only
+  tools whose `readOnlyHint` is true.
+
+### Changed
+- **MCP tool errors** -- tool execution failures now return `isError: true`
+  with the typed error JSON in the message, instead of a successful result
+  containing an `error` key. `serverInfo.version` reports the PaleoAST
+  version, and core tools declare real output schemas.
+- **Server instructions** -- rewritten around the project -> snapshot ->
+  analysis -> patch -> approval workflow, with the data-egress and
+  no-arbitrary-code boundaries stated up front.
+
 ## [1.2.0] - 2026-12-09
 
 ### Added

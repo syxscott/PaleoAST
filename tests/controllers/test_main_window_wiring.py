@@ -1211,6 +1211,37 @@ def test_agent_actions_remain_disabled_after_data_change(main_window):
         action.setEnabled.assert_called_with(False)
 
 
+def test_connect_agent_project_binds_cli_created_project(main_window, monkeypatch, tmp_path):
+    from pathlib import Path
+
+    from PyQt6.QtWidgets import QFileDialog, QMessageBox
+
+    from models.data_matrix import DataMatrix
+    from paleoast_agent.project import ProjectStore
+
+    root = tmp_path / "cli_project"
+    store = ProjectStore(root)
+    store.create("cli_project", DataMatrix([[1.0, 2.0], [3.0, 4.0]], col_labels=["x", "y"]))
+    store.write_json_at(
+        "results/gui_demo.json",
+        {"format": "paleoast_gui_result_v1", "cache_key": "demo", "value": {"ok": True}},
+    )
+
+    bridge = MagicMock()
+    main_window._agent_bridge = bridge
+    main_window._state.set_data_matrix(DataMatrix([[9.0]], col_labels=["old"]), mark_modified=False)
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *args, **kwargs: str(root))
+    monkeypatch.setattr(QMessageBox, "question", lambda *args, **kwargs: QMessageBox.StandardButton.Yes)
+    monkeypatch.setattr(QMessageBox, "information", MagicMock())
+
+    main_window._connect_agent_project()
+
+    bridge.bind_project.assert_called_once()
+    assert Path(bridge.bind_project.call_args.args[0]).resolve() == root.resolve()
+    assert main_window._state.data_matrix.data.tolist() == [[1.0, 2.0], [3.0, 4.0]]
+    assert main_window._state.get_cached_result("demo") == {"ok": True}
+
+
 def test_agent_export_requires_explicit_egress_confirmation(main_window, monkeypatch, tmp_path):
     from pathlib import Path
 

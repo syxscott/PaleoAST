@@ -2258,8 +2258,13 @@ class MainWindow(QMainWindow):
                 with contextlib.suppress(Exception):
                     bridge.close()
             self._log_agent_error("Agent Bridge unavailable", exc)
-            for action_name in ("_export_agent_action", "_preview_agent_action", "_rollback_agent_action"):
-                action = getattr(self, action_name, None)
+            for action_name in (
+                "_connect_agent_action",
+                "_export_agent_action",
+                "_preview_agent_action",
+                "_rollback_agent_action",
+            ):
+                action = self.__dict__.get(action_name)
                 if action is not None:
                     action.setEnabled(False)
             return False
@@ -2275,6 +2280,18 @@ class MainWindow(QMainWindow):
                 "row": self._state.row_metadata,
                 "column": self._state.column_metadata,
             }
+            self._agent_metadata_restore_pending = False
+
+    def _reset_agent_metadata_overrides(self) -> None:
+        # A project connection replaces the matrix wholesale, so any metadata
+        # edits made against the previous matrix must not survive into the
+        # exported state digest.
+        self._initialize_agent_metadata_tracking()
+        with self._agent_metadata_lock:
+            self._agent_metadata_overrides["row"].clear()
+            self._agent_metadata_overrides["column"].clear()
+            self._agent_metadata_managers["row"] = self._state.row_metadata
+            self._agent_metadata_managers["column"] = self._state.column_metadata
             self._agent_metadata_restore_pending = False
 
     def _sync_agent_metadata_tracking(self) -> None:
@@ -2453,6 +2470,55 @@ class MainWindow(QMainWindow):
             bridge.export_project_async(Path(root), on_exported, on_export_failed)
         except Exception as exc:
             self._report_agent_error("Agent project export failed", exc)
+
+    def _connect_agent_project(self) -> None:
+        # Bind a project created by the CLI or MCP server.  Loading its matrix
+        # and cached results first makes the GUI state match the project state,
+        # so the existing hash-bound approval flow works unchanged.
+        from PyQt6.QtWidgets import QFileDialog, QMessageBox
+
+        from paleoast_agent.errors import AgentError
+        from paleoast_agent.project import ProjectStore
+
+        bridge = self._agent_bridge
+        if bridge is None:
+            self._report_agent_error(
+                "Agent project connection failed", AgentError("bridge_unavailable", "Agent Bridge is unavailable.")
+            )
+            return
+        root = QFileDialog.getExistingDirectory(self, _("Connect Agent Project"), "")
+        if not root:
+            return
+        try:
+            store = ProjectStore(Path(root))
+            project = store.load()
+            results = store.load_results()
+        except Exception as exc:
+            self._report_agent_error("Agent project connection failed", exc)
+            return
+        if self._state.has_data:
+            confirmed = QMessageBox.question(
+                self,
+                _("Connect Agent Project"),
+                _(
+                    "Connect to this Agent project? The current spreadsheet and cached results "
+                    "will be replaced by the project's matrix."
+                ),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if confirmed != QMessageBox.StandardButton.Yes:
+                return
+        try:
+            self._state.set_data_matrix(project.matrix, _record_undo=False, _reset_metadata=True, mark_modified=False)
+            self._state.restore_cache(results)
+            self._update_data_display()
+            self._reset_agent_metadata_overrides()
+            bridge.bind_project(Path(root))
+        except Exception as exc:
+            self._report_agent_error("Agent Project connection failed", exc)
+            return
+        QMessageBox.information(self, _("Agent Project Connected"), str(root))
 
     def _preview_agent_patch(self) -> None:
         self._request_agent_patch("request_apply_patch", _("Preview Agent Patch"))
@@ -2705,8 +2771,13 @@ class MainWindow(QMainWindow):
 
         # A failed Bridge must stay unavailable even after later data changes.
         if getattr(self, "_agent_bridge", None) is None:
-            for action_name in ("_export_agent_action", "_preview_agent_action", "_rollback_agent_action"):
-                action = getattr(self, action_name, None)
+            for action_name in (
+                "_connect_agent_action",
+                "_export_agent_action",
+                "_preview_agent_action",
+                "_rollback_agent_action",
+            ):
+                action = self.__dict__.get(action_name)
                 if action is not None:
                     action.setEnabled(False)
 
@@ -2826,6 +2897,10 @@ class MainWindow(QMainWindow):
         self._export_plot_action = export_plot_action
 
         file_menu.addSeparator()
+
+        self._connect_agent_action = QAction(_("Connect Agent Project..."), self)
+        self._connect_agent_action.triggered.connect(self._connect_agent_project)
+        file_menu.addAction(self._connect_agent_action)
 
         self._export_agent_action = QAction(_("Export Agent Project..."), self)
         self._export_agent_action.triggered.connect(self._export_agent_project)

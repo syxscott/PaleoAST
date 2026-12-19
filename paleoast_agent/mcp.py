@@ -14,9 +14,13 @@ import sys
 import threading
 from collections.abc import Callable, Mapping
 from contextvars import ContextVar
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, BinaryIO
+from typing import TYPE_CHECKING, Any, BinaryIO, cast
 from urllib.parse import quote, unquote
+
+from pydantic import BaseModel, ConfigDict, Field
+from typing_extensions import TypedDict
 
 from .audit import audited_call
 from .bridge_client import BridgeClient
@@ -41,6 +45,125 @@ _MAX_PAGE_SIZE = 100
 _MAX_RESOURCE_ITEMS = 100
 _MAX_RESOURCE_BYTES = 16 * 1024 * 1024
 _CURRENT_PROJECT_ID: ContextVar[str | None] = ContextVar("paleoast_mcp_project_id", default=None)
+
+
+class ProjectSummary(TypedDict):
+    name: str
+    revision: int
+    shape: list[int]
+    row_labels: list[str]
+    col_labels: list[str]
+    runs: int
+
+
+class CatalogEntry(TypedDict):
+    name: str
+    category: str
+    description: str
+
+
+class CatalogParameter(BaseModel):
+    name: str
+    kind: str
+    required: bool
+    default: Any = None
+    annotation: str
+
+
+class CatalogDetail(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+    name: str
+    category: str
+    description: str
+    schema_: dict[str, Any] = Field(alias="schema")
+    parameters: list[CatalogParameter] = Field(default_factory=list)
+
+
+class DataSummary(ProjectSummary):
+    metadata_keys: list[str]
+    specimen_metadata_count: int
+    column_metadata_count: int
+
+
+class ProjectList(TypedDict):
+    projects: list[dict[str, Any]]
+
+
+class ProjectValidation(TypedDict):
+    valid: bool
+    hash: str
+    summary: ProjectSummary
+
+
+class ProjectCreated(ProjectSummary):
+    hash: str
+
+
+class SnapshotWork(TypedDict):
+    working_snapshot_id: str
+    path: str
+
+
+class JobSubmitted(TypedDict):
+    job_id: str
+
+
+class JobStatus(TypedDict, total=False):
+    job_id: str | None
+    status: str | None
+    progress: float | None
+    message: str | None
+    created_at: float | None
+    started_at: float | None
+    finished_at: float | None
+    project_root: str | None
+    error: dict[str, Any] | None
+    record: dict[str, Any] | None
+    records: list[dict[str, Any]] | None
+
+
+class RunSummary(TypedDict):
+    run_id: str
+    analysis: str
+    status: str
+    summary: str
+    warnings: list[str]
+    error: dict[str, Any] | None
+
+
+class ResultRead(RunSummary):
+    resource: str
+
+
+class ArtifactRead(TypedDict):
+    path: str
+    sha256: str
+    resource: str
+
+
+class RunList(TypedDict):
+    items: list[RunSummary]
+    total: int
+    limit: int
+    offset: int
+    next_offset: int | None
+
+
+class RootsList(TypedDict):
+    roots: list[dict[str, Any]]
+
+
+class PlanResult(TypedDict):
+    plan: str
+    model: str
+    stop_reason: str | None
+
+
+def _package_version() -> str:
+    try:
+        return version("paleoast")
+    except PackageNotFoundError:
+        return "unknown"
 
 
 class _LazyCatalogService:
@@ -102,29 +225,26 @@ class _ProjectJobManagers:
             raise first_error
 
 
-@functools.lru_cache(maxsize=1)
-def _tool_error_envelope_type() -> type[Any]:
-    from pydantic import BaseModel, ConfigDict
-
-    class TypedToolError(BaseModel):
-        model_config = ConfigDict(extra="forbid")
-        code: str
-        message: str
-        details: dict[str, Any]
-        retryable: bool
-        traceback: str | None
-
-    class ToolErrorEnvelope(BaseModel):
-        model_config = ConfigDict(extra="forbid")
-        error: TypedToolError
-
-    return ToolErrorEnvelope
-
-
 def _tool_io_error(exc: OSError) -> AgentError:
     if isinstance(exc, PermissionError):
         return AgentError("permission_denied", "Filesystem permission denied")
     return AgentError("io_error", str(exc) or "IO operation failed")
+
+
+def _tool_error(exc: AgentError) -> Any:
+    """Build the MCP tool-execution error that carries the typed payload.
+
+    MCP separates protocol errors (JSON-RPC error) from tool execution
+    errors (isError true).  A rejected parameter, a missing project, or a
+    failed analysis is the latter: the model must see a failed call so it can
+    correct the arguments instead of reading a successful result that happens
+    to contain an error key.  The canonical JSON stays in the message so
+    clients that only render text still expose code/details.
+    """
+
+    from mcp.server.fastmcp.exceptions import ToolError
+
+    return ToolError(dumps_canonical(exc.to_dict()))
 
 
 def _project_aware_tool(func: Callable[..., Any], scopes: tuple[str, ...]) -> Callable[..., Any]:
@@ -138,13 +258,6 @@ def _project_aware_tool(func: Callable[..., Any], scopes: tuple[str, ...]) -> Ca
             inspect.Parameter("project_id", inspect.Parameter.KEYWORD_ONLY, default=None, annotation=str | None)
         )
     signature = signature.replace(parameters=parameters)
-    return_annotation = signature.return_annotation
-    if (
-        return_annotation is not inspect.Signature.empty
-        and return_annotation is not dict
-        and getattr(return_annotation, "__origin__", None) is not dict
-    ):
-        signature = signature.replace(return_annotation=return_annotation | _tool_error_envelope_type())
 
     def select_project(kwargs: dict[str, Any]) -> tuple[str | None, Any]:
         project_id = kwargs.pop("project_id", None)
@@ -161,12 +274,11 @@ def _project_aware_tool(func: Callable[..., Any], scopes: tuple[str, ...]) -> Ca
             try:
                 return await guarded(*args, **kwargs)
             except AgentError as exc:
-                return {"error": exc.to_dict()}
+                raise _tool_error(exc) from exc
             except InsufficientScopeError:
-                error = AgentError("insufficient_scope", "Required OIDC scopes are missing")
-                return {"error": error.to_dict()}
+                raise _tool_error(AgentError("insufficient_scope", "Required OIDC scopes are missing")) from None
             except OSError as exc:
-                return {"error": _tool_io_error(exc).to_dict()}
+                raise _tool_error(_tool_io_error(exc)) from exc
             finally:
                 _CURRENT_PROJECT_ID.reset(token)
 
@@ -186,12 +298,11 @@ def _project_aware_tool(func: Callable[..., Any], scopes: tuple[str, ...]) -> Ca
         try:
             return guarded(*args, **kwargs)
         except AgentError as exc:
-            return {"error": exc.to_dict()}
+            raise _tool_error(exc) from exc
         except InsufficientScopeError:
-            error = AgentError("insufficient_scope", "Required OIDC scopes are missing")
-            return {"error": error.to_dict()}
+            raise _tool_error(AgentError("insufficient_scope", "Required OIDC scopes are missing")) from None
         except OSError as exc:
-            return {"error": _tool_io_error(exc).to_dict()}
+            raise _tool_error(_tool_io_error(exc)) from exc
         finally:
             _CURRENT_PROJECT_ID.reset(token)
 
@@ -443,6 +554,10 @@ def _result_summary(record: dict[str, Any]) -> dict[str, Any]:
 
 def _compact_job_status(status: dict[str, Any]) -> dict[str, Any]:
     compact = dict(status)
+    # JobManager.cancel returns the internal result slot alongside the status
+    # fields; job_status does not.  Dropping it keeps the two tools comparable.
+    compact.pop("result", None)
+    compact.setdefault("project_root", None)
     record = compact.get("record")
     if isinstance(record, dict):
         compact["record"] = {key: value for key, value in record.items() if key != "data"}
@@ -464,6 +579,7 @@ def build_server(
     project_lister: Callable[[], Mapping[str, Any]] | None = None,
     operations_config: Mapping[str, Any] | None = None,
     protocol_extras: bool = True,
+    read_only: bool = False,
 ) -> FastMCP:
     from mcp.server.fastmcp import FastMCP
     from mcp.types import ToolAnnotations
@@ -472,11 +588,19 @@ def build_server(
     server = FastMCP(
         "PaleoAST Agent",
         instructions=(
-            "Reproducible PaleoAST project analysis through typed tools. "
-            "Project data may be sent to the model provider; local stdio is not a sandbox."
+            "Analyze a PaleoAST project through typed tools. Workflow: project_inspect -> "
+            "catalog_describe -> snapshot_create -> snapshot_work -> analysis_run -> "
+            "analysis_run_wait -> result_read -> patch_create -> patch_preview -> "
+            "patch_request_apply -> approval_status. Never edit project files directly. "
+            "Project data may be sent to the model provider; local stdio is not a sandbox. "
+            "Apply and rollback only request GUI approval; report applied only when "
+            "approval_status says applied."
         ),
         **(http_config.fastmcp_kwargs() if http_config is not None else {}),
     )
+    low_level = getattr(server, "_mcp_server", None)
+    if low_level is not None:
+        low_level.version = _package_version()
     tool_scopes = dict((operations_config or {}).get("tool_scopes", {}))
     if project_lister is None and project_resolver is not None:
         project_lister = getattr(project_resolver, "list_projects", None)
@@ -526,7 +650,7 @@ def build_server(
 
         return decorate
 
-    def audited(name: str):
+    def audited(name: str, *, requires_project: bool = True):
         def decorate(func):
             @functools.wraps(func)
             async def wrapper(*args: Any, **kwargs: Any) -> Any:
@@ -538,11 +662,13 @@ def build_server(
                 # current context, so ``resolve_project()`` still sees the
                 # caller's contextvars.
                 try:
+                    if not requires_project:
+                        return func(*args, **kwargs)
                     return await asyncio.to_thread(
                         audited_call, resolve_project(), name, "agent", func, *args, **kwargs
                     )
                 except AgentError as exc:
-                    return {"error": exc.to_dict()}
+                    raise _tool_error(exc) from exc
 
             return wrapper
 
@@ -564,7 +690,7 @@ def build_server(
     if project_resolver is not None:
 
         @tool(read_only=True)
-        async def project_list() -> dict[str, Any]:
+        async def project_list() -> ProjectList:
             """List projects available to this MCP server."""
             # Directory scanning is I/O; keep it off the event loop for the same
             # reason the audited tools run in a worker thread.
@@ -572,48 +698,51 @@ def build_server(
 
     @tool(read_only=True)
     @audited("project_inspect")
-    def project_inspect() -> dict[str, Any]:
+    def project_inspect() -> ProjectSummary:
         """Return a compact project summary without exposing the full matrix."""
         return ProjectStore(resolve_project()).summary()
 
     @tool()
     @audited("project_create")
-    def project_create(name: str, matrix: dict[str, Any]) -> dict[str, Any]:
+    def project_create(name: str, matrix: dict[str, Any]) -> ProjectCreated:
         """Create a project from a PaleoAST matrix payload when the server was started with --allow-create."""
         if not allow_create:
             raise AgentError("project_creation_disabled", "Project creation requires --allow-create")
         store = ProjectStore(resolve_project())
         store.create(name, decode_matrix(matrix))
-        return {**store.summary(), "hash": store.hash()}
+        return cast(ProjectCreated, {**store.summary(), "hash": store.hash()})
 
     @tool(read_only=True)
     @audited("project_validate")
-    def project_validate() -> dict[str, Any]:
+    def project_validate() -> ProjectValidation:
         """Validate the bound project and return its content hash and summary."""
         store = ProjectStore(resolve_project())
-        return {"valid": True, "hash": store.hash(), "summary": store.summary()}
+        return cast(ProjectValidation, {"valid": True, "hash": store.hash(), "summary": store.summary()})
 
     @tool(read_only=True)
     @audited("data_summary")
-    def data_summary() -> dict[str, Any]:
+    def data_summary() -> DataSummary:
         """Return project shape plus metadata counts without returning raw matrix values."""
         project = ProjectStore(resolve_project()).load()
-        return {
-            **ProjectStore(resolve_project()).summary(),
-            "metadata_keys": sorted(project.matrix.metadata),
-            "specimen_metadata_count": sum(bool(metadata) for metadata in project.matrix.specimen_metadata),
-            "column_metadata_count": project.matrix.n_variables,
-        }
+        return cast(
+            DataSummary,
+            {
+                **ProjectStore(resolve_project()).summary(),
+                "metadata_keys": sorted(project.matrix.metadata),
+                "specimen_metadata_count": sum(bool(metadata) for metadata in project.matrix.specimen_metadata),
+                "column_metadata_count": project.matrix.n_variables,
+            },
+        )
 
     @tool(read_only=True)
-    @audited("catalog_list")
-    def catalog_list() -> list[dict[str, Any]]:
+    @audited("catalog_list", requires_project=False)
+    def catalog_list() -> list[CatalogEntry]:
         """List available PaleoAST analyses with categories and descriptions."""
         return catalog_service.list()
 
     @tool(read_only=True)
-    @audited("catalog_describe")
-    def catalog_describe(name: str) -> dict[str, Any]:
+    @audited("catalog_describe", requires_project=False)
+    def catalog_describe(name: str) -> CatalogDetail:
         """Describe an analysis, including a JSON Schema for its parameters."""
         return catalog_service.describe(name)
 
@@ -625,7 +754,7 @@ def build_server(
 
     @tool()
     @audited("snapshot_work")
-    def snapshot_work(base_snapshot_id: str, working_snapshot_id: str) -> dict[str, Any]:
+    def snapshot_work(base_snapshot_id: str, working_snapshot_id: str) -> SnapshotWork:
         """Create a working snapshot from an immutable base snapshot."""
         path = SnapshotService(ProjectStore(resolve_project())).create_working_copy(
             base_snapshot_id, working_snapshot_id
@@ -640,7 +769,7 @@ def build_server(
         params: dict[str, Any],
         seed: int | None = None,
         timeout_s: float | None = None,
-    ) -> dict[str, Any]:
+    ) -> JobSubmitted:
         """Start one typed analysis job; call catalog_describe first for the parameter JSON Schema."""
         return {"job_id": jobs.submit(working_snapshot_id, analysis, params, seed, timeout_s=timeout_s)}
 
@@ -651,13 +780,13 @@ def build_server(
         steps: list[dict[str, Any]],
         seed: int | None = None,
         timeout_s: float | None = None,
-    ) -> dict[str, Any]:
+    ) -> JobSubmitted:
         """Start a data-only workflow recipe and return a job identifier."""
         return {"job_id": jobs.submit_workflow(working_snapshot_id, steps, seed, timeout_s=timeout_s)}
 
     @tool(read_only=True)
     @audited("job_status")
-    def job_status(job_id: str) -> dict[str, Any]:
+    def job_status(job_id: str) -> JobStatus:
         """Return compact status, progress, and result summaries for a job."""
         return _compact_job_status(jobs.status(job_id))
 
@@ -675,7 +804,7 @@ def build_server(
 
     @tool(read_only=True)
     @audited("run_list")
-    def run_list(working_snapshot_id: str | None = None, limit: int = 20, offset: int = 0) -> dict[str, Any]:
+    def run_list(working_snapshot_id: str | None = None, limit: int = 20, offset: int = 0) -> RunList:
         """List compact run records for the project or a working snapshot with pagination."""
         limit, offset = _pagination(limit, offset)
         project_root = resolve_project()
@@ -692,19 +821,40 @@ def build_server(
                 if exc.code == "resource_io_error":
                     raise AgentError("invalid_run_record", f"Run result could not be read: {path.name}") from exc
                 raise
-            items.append(_result_summary(record) if isinstance(record, dict) else {"error": "invalid_run_record"})
+            if isinstance(record, dict):
+                items.append(_result_summary(record))
+            else:
+                # Keep the list item inside the RunSummary schema.  A bare
+                # {"error": ...} here made the whole tool fail output
+                # validation instead of reporting the bad record.
+                items.append(
+                    {
+                        "run_id": path.stem,
+                        "analysis": "unknown",
+                        "status": "invalid",
+                        "summary": "Invalid run record",
+                        "warnings": [],
+                        "error": {
+                            "code": "invalid_run_record",
+                            "message": "Stored run record is not an object",
+                        },
+                    }
+                )
         total = len(paths)
-        return {
-            "items": items,
-            "total": total,
-            "limit": limit,
-            "offset": offset,
-            "next_offset": offset + limit if offset + limit < total else None,
-        }
+        return cast(
+            RunList,
+            {
+                "items": items,
+                "total": total,
+                "limit": limit,
+                "offset": offset,
+                "next_offset": offset + limit if offset + limit < total else None,
+            },
+        )
 
     @tool(read_only=True)
     @audited("artifact_read")
-    def artifact_read(working_snapshot_id: str, path: str) -> dict[str, Any]:
+    def artifact_read(working_snapshot_id: str, path: str) -> ArtifactRead:
         """Return an artifact descriptor and MCP resource URI without inlining file bytes."""
         snapshot_root = _snapshot_root(resolve_project(), working_snapshot_id)
         relative = safe_relative_path(path)
@@ -719,14 +869,17 @@ def build_server(
 
     @tool(read_only=True)
     @audited("result_read")
-    def result_read(working_snapshot_id: str, run_id: str) -> dict[str, Any]:
+    def result_read(working_snapshot_id: str, run_id: str) -> ResultRead:
         """Return a compact run record and the URI of its full result resource."""
         snapshot_root = _snapshot_root(resolve_project(), working_snapshot_id)
         record = _read_result(snapshot_root, run_id)
-        return {
-            **_result_summary(record),
-            "resource": snapshot_resource_uri(f"{working_snapshot_id}/result/{run_id}"),
-        }
+        return cast(
+            ResultRead,
+            {
+                **_result_summary(record),
+                "resource": snapshot_resource_uri(f"{working_snapshot_id}/result/{run_id}"),
+            },
+        )
 
     @tool()
     @audited("patch_create")
@@ -878,6 +1031,11 @@ def build_server(
         register_protocol_extras(server, catalog_service, jobs, lambda: resolve_project())
 
     _install_project_aware_tools(server, tool_scopes)
+    if read_only:
+        for name, tool in tuple(server._tool_manager._tools.items()):
+            annotations = tool.annotations
+            if annotations is None or not annotations.readOnlyHint:
+                server._tool_manager._tools.pop(name, None)
     server._paleoast_jobs = jobs
     server._paleoast_project_resolver = resolve_project
     server._paleoast_tool_scopes = tool_scopes
@@ -909,6 +1067,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--rate-limit", type=int, help="HTTP requests per minute per client IP")
     parser.add_argument("--rate-limit-burst", type=int, help="HTTP token bucket burst size")
     parser.add_argument("--metrics-path", default="/metrics", help="HTTP metrics route")
+    parser.add_argument("--read-only", action="store_true", help="Expose only read-only tools")
     args = parser.parse_args(argv)
     if args.default_project is not None and args.registry is None:
         parser.error("--default-project requires --registry")
@@ -961,6 +1120,7 @@ def main(argv: list[str] | None = None) -> int:
     build_options: dict[str, Any] = {
         "allow_create": args.allow_create,
         "http_config": http_config,
+        "read_only": args.read_only,
     }
     if project_resolver is not None:
         build_options["project_resolver"] = project_resolver

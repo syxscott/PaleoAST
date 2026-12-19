@@ -14,7 +14,6 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
-from pydantic import ValidationError
 
 import paleoast_agent.http_runtime as http_runtime
 import paleoast_agent.mcp as mcp_adapter
@@ -31,8 +30,21 @@ def make_project(tmp_path: Path, name: str, values: list[list[float]]) -> Path:
     return root
 
 
+def _json_from_text(message: str) -> dict[str, Any]:
+    start = message.find("{")
+    assert start >= 0, message
+    payload = json.JSONDecoder().raw_decode(message[start:])[0]
+    assert isinstance(payload, dict)
+    return payload
+
+
 def call_tool(server: Any, name: str, arguments: dict[str, Any] | None = None) -> Any:
-    result = asyncio.run(server.call_tool(name, arguments or {}))
+    from mcp.server.fastmcp.exceptions import ToolError
+
+    try:
+        result = asyncio.run(server.call_tool(name, arguments or {}))
+    except ToolError as exc:
+        return {"error": _json_from_text(str(exc))}
     if isinstance(result, tuple):
         content, structured = result
         if structured is not None:
@@ -296,43 +308,22 @@ def _resolve_output_schema(schema: dict[str, Any], root: dict[str, Any]) -> dict
     return resolved
 
 
-def test_non_dict_tool_error_output_schema_is_strict(
+def test_non_dict_tool_output_schema_describes_success_only(
     registry_server: tuple[Any, ProjectRegistry, dict[str, Path]],
 ) -> None:
+    # Tool execution errors are reported with isError=true, not as a union
+    # branch of the success schema.  catalog_list therefore declares an array
+    # of catalog entries and no error envelope.
     server, _, _ = registry_server
     tool = server._tool_manager._tools["catalog_list"]
     schema = tool.output_schema
     assert schema is not None
-
     result_schema = schema["properties"]["result"]
-    branches = result_schema.get("anyOf", [result_schema])
-    error_branches = [branch for branch in branches if "error" in branch.get("properties", {}) or "$ref" in branch]
-    assert error_branches, "catalog_list must declare a dedicated typed error envelope"
-    error_schema = _resolve_output_schema(error_branches[0], schema)
-    assert error_schema["additionalProperties"] is False
-    assert error_schema["required"] == ["error"]
-    error_value_schema = _resolve_output_schema(error_schema["properties"]["error"], schema)
-    assert error_value_schema["additionalProperties"] is False
-    assert set(error_value_schema["required"]) == {"code", "message", "details", "retryable", "traceback"}
-
-    output_model = tool.fn_metadata.output_model
-    valid_error = {
-        "error": {
-            "code": "insufficient_scope",
-            "message": "Required OIDC scopes are missing",
-            "details": {},
-            "retryable": False,
-            "traceback": None,
-        }
-    }
-    output_model.model_validate({"result": [{"name": "pca"}]})
-    output_model.model_validate({"result": valid_error})
-    with pytest.raises(ValidationError):
-        output_model.model_validate({"result": {"unexpected": True}})
-    with pytest.raises(ValidationError):
-        output_model.model_validate({"result": {"error": {"code": "insufficient_scope"}}})
-    with pytest.raises(ValidationError):
-        output_model.model_validate({"result": {**valid_error, "unexpected": True}})
+    assert result_schema["type"] == "array"
+    entry_schema = _resolve_output_schema(result_schema["items"], schema)
+    assert entry_schema["type"] == "object"
+    assert set(entry_schema["required"]) == {"name", "category", "description"}
+    assert "error" not in json.dumps(schema)
 
 
 def _cross_project_result_link(roots: dict[str, Path], result_root: Path) -> Path:

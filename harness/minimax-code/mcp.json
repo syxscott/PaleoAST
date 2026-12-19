@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "paleoast": {
+      "type": "stdio",
+      "command": "paleoast-agent-mcp",
+      "args": ["--project", "C:/path/to/paleoast-project"],
+      "timeout": 600000
+    }
+  }
+}

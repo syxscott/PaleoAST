@@ -96,7 +96,19 @@ def make_server(root: Path, jobs: Any | None = None) -> FastMCP:
     return server
 
 
+def _json_from_text(message: str) -> dict[str, Any]:
+    start = message.find("{")
+    assert start >= 0, message
+    payload = json.JSONDecoder().raw_decode(message[start:])[0]
+    assert isinstance(payload, dict)
+    return payload
+
+
 def tool_payload(result: types.CallToolResult) -> dict[str, Any]:
+    if result.isError:
+        texts = [item.text for item in result.content if isinstance(item, types.TextContent)]
+        assert len(texts) == 1, result
+        return {"error": _json_from_text(texts[0])}
     if result.structuredContent is not None:
         structured = result.structuredContent
         if set(structured) == {"result"}:
@@ -111,6 +123,16 @@ def assert_typed_error(payload: dict[str, Any], code: str) -> None:
     assert set(payload) == {"error"}
     assert set(payload["error"]) == ERROR_KEYS
     assert payload["error"]["code"] == code
+
+
+def call_tool_payload(server: Any, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
+    from mcp.server.fastmcp.exceptions import ToolError
+
+    try:
+        result = asyncio.run(server.call_tool(name, arguments or {}))
+    except ToolError as exc:
+        return {"error": _json_from_text(str(exc))}
+    return direct_tool_payload(result)
 
 
 def direct_tool_payload(result: Any) -> dict[str, Any]:
@@ -362,7 +384,8 @@ def test_analysis_run_wait_without_request_context_skips_progress(project_root: 
     except Exception as exc:
         pytest.fail(f"analysis_run_wait raised outside an active request: {type(exc).__name__}: {exc}")
 
-    assert direct_tool_payload(result) == {
+    payload = direct_tool_payload(result)
+    assert {key: payload[key] for key in ("job_id", "status", "progress", "record")} == {
         "job_id": "job_001",
         "status": "succeeded",
         "progress": 1.0,
@@ -384,7 +407,7 @@ def test_direct_server_call_rejects_boolean_numeric_parameters(
     jobs = SequenceJobManager([{"job_id": "job_001", "status": "succeeded", "progress": 1.0}])
     server = make_server(project_root, jobs)
 
-    payload = direct_tool_payload(asyncio.run(server.call_tool(tool_name, arguments)))
+    payload = call_tool_payload(server, tool_name, arguments)
 
     assert_typed_error(payload, "invalid_parameters")
 
@@ -396,12 +419,9 @@ def test_plan_analysis_invalid_max_tokens_return_typed_error_and_audit(project_r
     assert schema["type"] == "integer"
     assert schema["default"] == 1024
 
-    try:
-        result = asyncio.run(server.call_tool("plan_analysis", {"objective": "Plan a PCA", "max_tokens": max_tokens}))
-    except Exception as exc:
-        pytest.fail(f"plan_analysis raised before typed validation: {type(exc).__name__}: {exc}")
+    payload = call_tool_payload(server, "plan_analysis", {"objective": "Plan a PCA", "max_tokens": max_tokens})
 
-    assert_typed_error(direct_tool_payload(result), "invalid_parameters")
+    assert_typed_error(payload, "invalid_parameters")
     plan_audits = [entry for entry in audit_entries(project_root) if entry["tool"] == "plan_analysis"]
     assert len(plan_audits) == 1
     assert plan_audits[0]["status"] == "failed"
@@ -564,7 +584,12 @@ def test_project_create_guided_requires_form_elicitation_capability(tmp_path: Pa
     context = SimpleNamespace(session=UrlOnlySession(), elicit=elicit)
     tool = server._tool_manager._tools["project_create_guided"]
 
-    payload = asyncio.run(tool.fn(ctx=context, name="new", matrix={}))
+    from mcp.server.fastmcp.exceptions import ToolError
+
+    try:
+        payload = asyncio.run(tool.fn(ctx=context, name="new", matrix={}))
+    except ToolError as exc:
+        payload = {"error": _json_from_text(str(exc))}
 
     assert_typed_error(payload, "client_capability_unsupported")
     assert payload["error"]["details"] == {"capability": "elicitation"}

@@ -48,6 +48,11 @@ It does **not**:
 5. Run your external Agent/MCP client against the exported project using the
    stdio command in section 4. PaleoAST does not have a **Run Agent** button;
    the MCP client is the Agent entry point.
+
+   If the project was created by `paleoast-agent project create` or the MCP
+   `project_create` tool, choose **File > Connect Agent Project...** instead
+   of exporting. The GUI loads the project's matrix and cached results and
+   binds the Bridge, so the approval dialog can find that project's patches.
 6. The Agent should create a working snapshot, run analysis there, and create a
    patch. In PaleoAST, choose **File > Preview Agent Patch...** and select the
    patch JSON file.
@@ -202,6 +207,21 @@ Do not run the server interactively for normal use, and do not treat its
 stdout as a log channel; it is the MCP wire stream. The declared optional
 dependencies are `mcp>=1.26,<2` and `PyJWT[crypto]>=2.10,<3`.
 
+### Harness clients
+
+Ready-to-adapt configs and skills for Claude Code, Codex, WorkBuddy Code IDE,
+and MiniMax Code live in `harness/`; the step-by-step guide is
+`docs/harnesses.md`. Generate and check a config with:
+
+```bash
+paleoast-agent setup --project /path/to/project --client claude-code
+paleoast-agent doctor --project /path/to/project
+```
+
+`setup` merges the entry into the client's config, writes a `.bak` copy
+first, and never prints the rest of the user's config. `--read-only` exposes
+only read-only tools.
+
 ### Streamable HTTP and SSE
 
 Use `--transport streamable-http` for the `/mcp` endpoint or `--transport sse`
@@ -258,6 +278,7 @@ To create a project through MCP, start an empty destination with
 
 | Tool | Arguments | Purpose |
 |---|---|---|
+| `project_list` | none | List projects in a `--registry` server. |
 | `project_inspect` | none | Project name, revision, shape, label previews, and run count. |
 | `project_create` | `name`, `matrix` | Create a project from a matrix payload when started with `--allow-create`. |
 | `project_validate` | none | Validate the bound project and return its content hash and summary. |
@@ -283,6 +304,9 @@ To create a project through MCP, start an empty destination with
 | `client_roots` | none | List roots advertised by a client that supports the Roots capability. |
 | `plan_analysis` | `objective`, optional `analysis`, `working_snapshot_id`, `max_tokens` | Ask a sampling-capable client to plan from project summary and catalog metadata only. |
 | `project_create_guided` | `name`, `matrix` | Elicit confirmation, then delegate to the audited `project_create` tool. |
+
+Every project tool also accepts an optional `project_id` when the server was
+started with `--registry`; omit it to use `--default-project`.
 
 The server also registers the `analysis_plan` and `result_summary` prompts,
 plus completion handlers for analysis names and snapshot identifiers. Client

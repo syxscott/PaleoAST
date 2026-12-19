@@ -8,6 +8,12 @@ TRANSLATIONS = {
     # Agent 集成
     "Agent Patch Preview": "Agent 补丁预览",
     "Agent Data Export": "Agent 数据导出",
+    "Connect Agent Project...": "连接 Agent 项目...",
+    "Connect Agent Project": "连接 Agent 项目",
+    "Agent Project Connected": "Agent 项目已连接",
+    "Agent project connection failed": "Agent 项目连接失败",
+    "Agent Project connection failed": "Agent 项目连接失败",
+    "Connect to this Agent project? The current spreadsheet and cached results will be replaced by the project's matrix.": "连接到此 Agent 项目？当前表格和缓存结果将被项目的矩阵替换。",
     "The exported project includes the current matrix, metadata, cached results, and project files. An Agent may send this data to its model provider. Continue?": "导出的项目包含当前矩阵、元数据、缓存结果和项目文件。Agent 可能将这些数据发送到其模型提供商。是否继续？",
     "Warnings": "警告",
     "Rollback Agent Patch": "回滚 Agent 补丁",

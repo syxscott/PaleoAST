@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "name": "paleoast",
+  "displayName": "PaleoAST",
+  "version": "1.0.0",
+  "description": "Run reproducible PaleoAST paleontological analyses through MCP and approve resulting patches in the desktop app.",
+  "author": "PaleoAST Development Team",
+  "icon": "icon.png",
+  "category": "Science & Healthcare",
+  "exampleQueries": [
+    "Inspect the PaleoAST project and list available analyses",
+    "Run PCA on the working snapshot with seed 42",
+    "Preview the patch created from the latest analysis"
+  ],
+  "apps": [],
+  "mcpServers": ["paleoast.mcp.json"],
+  "skills": ["skills/paleoast/SKILL.md"]
+}

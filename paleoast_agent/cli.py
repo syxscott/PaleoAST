@@ -13,6 +13,7 @@ from .audit import audited_call
 from .bridge_client import BridgeClient
 from .catalog import CatalogService
 from .errors import AgentError
+from .harness import CLIENT_IDS, doctor, install, print_config
 from .job_store import JobStore
 from .jobs import JobManager, _validated_seed
 from .jsoncodec import loads_strict
@@ -52,6 +53,9 @@ _ARGUMENT_ERROR_CODES = {
     "invalid_manifest",
     "invalid_result",
     "invalid_job_record",
+    "invalid_client",
+    "invalid_scope",
+    "invalid_config",
 }
 
 
@@ -184,6 +188,21 @@ def build_parser() -> argparse.ArgumentParser:
     repro_verify.add_argument("--atol", type=float, default=1e-12, help="Absolute numeric tolerance")
     repro_lock = repro_sub.add_parser("export-lock", help="Export exact installed distribution versions")
     repro_lock.add_argument("--output", type=Path, required=True, help="Destination JSON lock file")
+
+    setup = subparsers.add_parser("setup", help="Write MCP client configuration for a project")
+    setup.add_argument("--project", type=Path, required=True, help="Existing PaleoAST project root")
+    setup.add_argument(
+        "--client", action="append", choices=CLIENT_IDS, default=[], help="Client to configure; repeatable"
+    )
+    setup.add_argument("--scope", choices=("user", "project"), default="user", help="Config scope")
+    setup.add_argument("--mcp-command", default=None, help="Explicit MCP server executable")
+    setup.add_argument("--dry-run", action="store_true", help="Print the result without writing")
+    setup.add_argument("--print", dest="print_only", action="store_true", help="Print config text only")
+
+    doctor_parser = subparsers.add_parser("doctor", help="Check the Agent/MCP installation and client configs")
+    doctor_parser.add_argument("--project", type=Path, help="Optional project root to validate")
+    doctor_parser.add_argument("--client", action="append", choices=CLIENT_IDS, help="Limit client checks")
+    doctor_parser.add_argument("--strict", action="store_true", help="Exit non-zero when a non-critical check fails")
     return parser
 
 
@@ -338,6 +357,23 @@ def _dispatch(args: argparse.Namespace) -> Any:
             return registry.list()
         if args.action == "resolve":
             return {"project_id": args.id, "root": registry.resolve(args.id).as_posix()}
+    if args.command == "setup":
+        clients = args.client or list(CLIENT_IDS)
+        command = [args.mcp_command] if args.mcp_command else None
+        results = []
+        for client in clients:
+            if args.print_only:
+                results.append(
+                    {
+                        "client": client,
+                        "content": print_config(client, args.project, command=command),
+                    }
+                )
+            else:
+                results.append(install(client, args.project, scope=args.scope, command=command, dry_run=args.dry_run))
+        return results[0] if len(results) == 1 else {"results": results}
+    if args.command == "doctor":
+        return doctor(args.project, clients=tuple(args.client or CLIENT_IDS))
     raise AgentError("invalid_command", "Unsupported command")
 
 
@@ -350,7 +386,7 @@ def _emit_error(error: dict[str, Any]) -> None:
 
 
 def _require_existing_project_root(args: argparse.Namespace) -> None:
-    if args.command in {"catalog", "registry"}:
+    if args.command in {"catalog", "registry", "setup", "doctor"}:
         return
     if args.command == "project" and args.action in {"create", "import"}:
         return
@@ -369,7 +405,9 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         args = build_parser().parse_args(arguments)
         _require_existing_project_root(args)
-        if args.command in {"catalog", "registry"} or (args.command == "repro" and args.action == "export-lock"):
+        if args.command in {"catalog", "registry", "setup", "doctor"} or (
+            args.command == "repro" and args.action == "export-lock"
+        ):
             result = _dispatch(args)
         else:
             result = audited_call(
@@ -380,6 +418,13 @@ def main(argv: list[str] | None = None) -> int:
                 args,
                 audit_details=vars(args),
             )
+        if (
+            args.command == "doctor"
+            and getattr(args, "strict", False)
+            and not all(item.get("ok", False) for item in result.get("checks", []))
+        ):
+            print(json.dumps(result, ensure_ascii=False, sort_keys=True, allow_nan=False))
+            return 1
         print(json.dumps(result, ensure_ascii=False, sort_keys=True, allow_nan=False))
         return 0
     except AgentError as exc:

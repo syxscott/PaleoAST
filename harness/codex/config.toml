@@ -1,0 +1,18 @@
+# PaleoAST MCP server for Codex.
+#
+# User scope:   ~/.codex/config.toml
+# Project scope: <project>/.codex/config.toml   (only for trusted projects)
+#
+# Replace the project path with the exported PaleoAST project directory.
+# Raise tool_timeout_sec for long analyses; the default is 60 seconds.
+
+[mcp_servers.paleoast]
+command = "paleoast-agent-mcp"
+args = ["--project", "C:/path/to/paleoast-project"]
+startup_timeout_sec = 30
+tool_timeout_sec = 600
+
+# Optional: keep the server out of unrelated sessions without deleting it.
+# enabled = false
+# enabled_tools = ["project_inspect", "catalog_list", "catalog_describe", "analysis_run", "job_status", "result_read"]
+# disabled_tools = ["project_create", "project_create_guided"]

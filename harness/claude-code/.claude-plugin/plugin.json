@@ -1,0 +1,12 @@
+{
+  "name": "paleoast",
+  "description": "Run reproducible PaleoAST analyses through MCP and approve resulting patches in the desktop app.",
+  "version": "1.1.2",
+  "author": {
+    "name": "PaleoAST Development Team"
+  },
+  "homepage": "https://github.com/syxscott/PaleoAST",
+  "repository": "https://github.com/syxscott/PaleoAST.git",
+  "license": "MIT",
+  "keywords": ["paleontology", "statistics", "mcp"]
+}

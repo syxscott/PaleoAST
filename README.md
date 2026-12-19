@@ -32,6 +32,7 @@
 ## Table of Contents / 目录
 
 - [Features / 功能特性](#-features--功能特性)
+- [Agent / MCP / CLI](#-agent--mcp--cli)
 - [Quick Start / 快速开始](#-quick-start--快速开始)
 - [Operation Guide / 操作指南](#-operation-guide--操作指南)
 - [Module Overview / 模块概览](#-module-overview--模块概览)
@@ -98,6 +99,36 @@
 | **Eigenshape** | 特征形状分析 |
 | **Allometry** | 异速生长分析 — 尺寸-形状多元回归 |
 | **2B-PLS** | 形态整合分析 — 两块偏最小二乘法 |
+
+---
+
+## Agent / MCP / CLI
+
+PaleoAST exposes the same typed analysis surface to the desktop GUI, a JSON
+CLI, and an MCP server. The server speaks stdio, Streamable HTTP, and SSE; the
+GUI keeps the human approval decision.
+
+```bash
+python -m pip install ".[agent]"
+paleoast-agent --help
+paleoast-agent-mcp --project /path/to/exported-project
+```
+
+Connect Claude Code, Codex, WorkBuddy Code IDE, or MiniMax Code:
+
+```bash
+paleoast-agent setup --project /path/to/project --client claude-code
+paleoast-agent doctor --project /path/to/project
+```
+
+Ready-to-adapt configs and skills live in [`harness/`](harness/README.md); the
+step-by-step guide is [`docs/harnesses.md`](docs/harnesses.md). The full
+protocol, project layout, and security model are in
+[`docs/agent-integration.md`](docs/agent-integration.md).
+
+A project exported from the GUI is bound automatically. For a project created
+by the CLI or MCP, choose **File > Connect Agent Project...** before asking the
+GUI to approve a patch.
 
 ---
 

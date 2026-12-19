@@ -8,6 +8,12 @@ TRANSLATIONS = {
     # Agent integration
     "Agent Patch Preview": "Agent Patch Preview",
     "Agent Data Export": "Agent Data Export",
+    "Connect Agent Project...": "Connect Agent Project...",
+    "Connect Agent Project": "Connect Agent Project",
+    "Agent Project Connected": "Agent Project Connected",
+    "Agent project connection failed": "Agent project connection failed",
+    "Agent Project connection failed": "Agent Project connection failed",
+    "Connect to this Agent project? The current spreadsheet and cached results will be replaced by the project's matrix.": "Connect to this Agent project? The current spreadsheet and cached results will be replaced by the project's matrix.",
     "The exported project includes the current matrix, metadata, cached results, and project files. An Agent may send this data to its model provider. Continue?": "The exported project includes the current matrix, metadata, cached results, and project files. An Agent may send this data to its model provider. Continue?",
     "Warnings": "Warnings",
     "Rollback Agent Patch": "Rollback Agent Patch",

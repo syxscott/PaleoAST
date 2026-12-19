@@ -144,7 +144,12 @@ def write_run(snapshot: Path, run_id: str = "run_001") -> dict[str, Any]:
 
 
 def call_tool(server: Any, name: str, arguments: dict[str, Any] | None = None) -> Any:
-    result = asyncio.run(server.call_tool(name, arguments or {}))
+    from mcp.server.fastmcp.exceptions import ToolError
+
+    try:
+        result = asyncio.run(server.call_tool(name, arguments or {}))
+    except ToolError as exc:
+        return {"error": error_envelope(str(exc))}
     if isinstance(result, tuple):
         content, structured = result
         if structured is not None:
@@ -460,6 +465,16 @@ def test_run_list_tool_paginates(server: Any, project_root: Path) -> None:
     assert payload["next_offset"] == 2
 
 
+def test_run_list_reports_non_object_record_without_failing_output_validation(server: Any, project_root: Path) -> None:
+    (project_root / "results" / "broken.json").write_text("[]", encoding="utf-8")
+
+    payload = call_tool(server, "run_list")
+
+    item = next(item for item in payload["items"] if item["run_id"] == "broken")
+    assert item["status"] == "invalid"
+    assert item["error"]["code"] == "invalid_run_record"
+
+
 def test_run_list_checks_result_paths_against_project_root(
     server: Any, project_root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -540,10 +555,10 @@ def test_wire_run_list_invalid_utf8_is_structured(project_root: Path, sdk_availa
         async with wire_session(project_root) as session:
             result = await session.call_tool("run_list", {})
 
-            assert result.structuredContent is not None
-            assert result.structuredContent["error"]["code"] == "invalid_run_record"
-            text_payloads = [json.loads(item.text) for item in result.content if hasattr(item, "text")]
-            assert result.structuredContent in text_payloads
+            assert result.isError is True
+            assert result.structuredContent is None
+            text_payloads = [{"error": error_envelope(item.text)} for item in result.content if hasattr(item, "text")]
+            assert text_payloads[0]["error"]["code"] == "invalid_run_record"
 
     asyncio.run(scenario())
 
@@ -589,9 +604,10 @@ def test_http_transport_passes_auth_config_to_server(project_root: Path, monkeyp
         def run(self, transport):
             captured["transport"] = transport
 
-    def fake_build_server(root, *, allow_create=False, http_config=None):
+    def fake_build_server(root, *, allow_create=False, http_config=None, read_only=False, **kwargs):
         captured["allow_create"] = allow_create
         captured["http_config"] = http_config
+        captured["read_only"] = read_only
         return FakeServer()
 
     monkeypatch.setattr(mcp_adapter, "build_server", fake_build_server)
@@ -903,11 +919,12 @@ def test_wire_tool_agent_error_is_structured(project_root: Path, sdk_available: 
                 {"working_snapshot_id": "missing", "path": "results/run.json"},
             )
 
-            assert result.structuredContent is not None
-            assert result.structuredContent["error"]["code"] == "snapshot_not_found"
-            assert set(result.structuredContent["error"]) == {"code", "message", "details", "retryable", "traceback"}
-            text_payloads = [json.loads(item.text) for item in result.content if hasattr(item, "text")]
-            assert result.structuredContent in text_payloads
+            assert result.isError is True
+            assert result.structuredContent is None
+            text_payloads = [{"error": error_envelope(item.text)} for item in result.content if hasattr(item, "text")]
+            payload = text_payloads[0]["error"]
+            assert payload["code"] == "snapshot_not_found"
+            assert set(payload) == {"code", "message", "details", "retryable", "traceback"}
 
     asyncio.run(scenario())
 
