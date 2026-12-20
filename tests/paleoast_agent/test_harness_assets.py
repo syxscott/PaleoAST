@@ -62,3 +62,22 @@ def test_expected_client_list_matches_supported_clients() -> None:
         assert client in CLIENT_IDS
         assert (HARNESS / client).is_dir()
     assert set(EXPECTED_TEMPLATE_CLIENTS) < set(CLIENT_IDS)
+
+
+def test_per_client_quick_starts_exist() -> None:
+    docs = REPO_ROOT / "docs" / "harnesses"
+    for client in (
+        "claude-code",
+        "codex",
+        "cursor",
+        "vscode",
+        "claude-desktop",
+        "workbuddy",
+        "minimax-code",
+    ):
+        path = docs / f"{client}.md"
+        assert path.is_file(), path
+        assert "paleoast-agent-mcp" in path.read_text(encoding="utf-8")
+    vscode = (docs / "vscode.md").read_text(encoding="utf-8")
+    assert '"servers"' in vscode
+    assert '"mcpServers"' not in vscode

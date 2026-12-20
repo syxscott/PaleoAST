@@ -1,8 +1,22 @@
 # Harness integration guide
 
-PaleoAST ships one MCP server and one CLI. This page shows how to connect them
-to Claude Code, Codex, WorkBuddy Code IDE, and MiniMax Code, and how to finish
-the approval loop when the project was created outside the GUI.
+PaleoAST supports Claude Code, Codex, Cursor, VS Code, Claude Desktop,
+WorkBuddy Code IDE, and MiniMax Code. This page is the index; each client has
+a five-step quick start under docs/harnesses/.
+
+## Per-client quick starts
+
+| Client | Quick start | Config |
+|---|---|---|
+| Claude Code | [claude-code.md](harnesses/claude-code.md) | .mcp.json / ~/.claude.json |
+| Codex | [codex.md](harnesses/codex.md) | ~/.codex/config.toml |
+| Cursor | [cursor.md](harnesses/cursor.md) | ~/.cursor/mcp.json |
+| VS Code | [vscode.md](harnesses/vscode.md) | .vscode/mcp.json (servers key) |
+| Claude Desktop | [claude-desktop.md](harnesses/claude-desktop.md) | claude_desktop_config.json |
+| WorkBuddy | [workbuddy.md](harnesses/workbuddy.md) | ~/.codebuddy/mcp.json |
+| MiniMax Code | [minimax-code.md](harnesses/minimax-code.md) | ~/.minimax/mcp.json |
+
+Each page covers install, config, verify, first prompt, and troubleshooting.
 
 ## Prerequisites
 
