@@ -273,8 +273,10 @@ def test_delayed_final_result_wins_over_cancel_or_timeout(tmp_path: Path, mode: 
             raise queue.Empty
 
         def get(self, timeout: float) -> dict[str, Any]:
-            if not self.ready.wait(timeout):
-                raise queue.Empty
+            # Delay relative to the caller's deadline instead of a wall-clock
+            # timer: the timer could fire after the 0.2s drain window on a
+            # loaded CI runner, which made this test flaky.
+            time.sleep(min(0.02, max(timeout, 0.0) / 2))
             return result
 
         def close(self) -> None:
@@ -322,8 +324,10 @@ def test_cleanup_drain_adopts_delayed_final_result(tmp_path: Path, monkeypatch: 
             raise queue.Empty
 
         def get(self, timeout: float) -> dict[str, Any]:
-            if not self.ready.wait(timeout):
-                raise queue.Empty
+            # Delay relative to the caller's deadline instead of a wall-clock
+            # timer: the timer could fire after the 0.2s drain window on a
+            # loaded CI runner, which made this test flaky.
+            time.sleep(min(0.02, max(timeout, 0.0) / 2))
             return result
 
         def close(self) -> None:
