@@ -1,9 +1,10 @@
 import hashlib
 import json
+import tracemalloc
 
 import pytest
 
-from paleoast_agent.audit import AuditLog, audited_call
+from paleoast_agent.audit import AuditLog, audited_call, hash_json_stream
 from paleoast_agent.errors import AgentError
 from paleoast_agent.jsoncodec import dumps_canonical
 
@@ -117,3 +118,75 @@ def test_audited_call_does_not_forward_audit_details(tmp_path):
 
     assert result == {"path": "data/matrix.json"}
     assert received == [{"path": "data/matrix.json"}]
+
+
+EQUIVALENCE_CORPUS = [
+    None,
+    True,
+    False,
+    0,
+    1,
+    -7,
+    2**63,
+    1.0,
+    1e-7,
+    3.5,
+    0.1,
+    -0.0,
+    "plain",
+    "café 中文 \U0001f600",
+    'quote" back\\ tab\t nl\n',
+    {},
+    [],
+    {"b": 1, "a": 2},
+    {"z": [1, {"y": None}], "a": []},
+    [1, [2, [3, {"k": "v"}]]],
+    {"nested": {"list": [True, False, None, 1.5]}},
+]
+
+
+@pytest.mark.parametrize("value", EQUIVALENCE_CORPUS)
+def test_hash_json_stream_matches_dumps_canonical(value):
+    expected = hashlib.sha256(dumps_canonical(value).encode("utf-8")).hexdigest()
+    assert hash_json_stream(value) == expected
+
+
+def test_hash_json_stream_large_native_list_streams_without_full_copy():
+    big = [[i * j for j in range(200)] for i in range(200)]
+    canonical = dumps_canonical(big)
+    expected = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    tracemalloc.start()
+    try:
+        result = hash_json_stream(big)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert result == expected
+    assert peak < 4 * len(canonical)
+
+
+def test_audited_call_args_sha256_matches_hash_json_stream(tmp_path):
+    payload = {"operation": "add", "matrix": [[1, 2], [3, 4]]}
+
+    audited_call(tmp_path, "matrix_add", "agent", lambda: 0, audit_details=payload)
+
+    entry = read_entries(tmp_path)[0]
+    assert "args_sha256" in entry["detail_keys"]
+    expected_details = {"args_sha256": hash_json_stream(payload)}
+    assert entry["details_sha256"] == hashlib.sha256(dumps_canonical(expected_details).encode("utf-8")).hexdigest()
+
+
+def test_audited_call_failure_still_writes_args_sha256(tmp_path):
+    def fail(secret):
+        raise AgentError("denied", "Operation denied")
+
+    with pytest.raises(AgentError):
+        audited_call(tmp_path, "matrix_delete", "agent", fail, "raw-secret")
+
+    entry = read_entries(tmp_path)[0]
+    assert entry["status"] == "failed"
+    assert entry["detail_keys"] == ["args_sha256", "code"]
+    expected_details = {"code": "denied", "args_sha256": hash_json_stream({"args": ("raw-secret",), "kwargs": {}})}
+    assert entry["details_sha256"] == hashlib.sha256(dumps_canonical(expected_details).encode("utf-8")).hexdigest()

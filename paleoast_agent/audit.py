@@ -7,8 +7,31 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from .jsoncodec import dumps_canonical
+from .jsoncodec import _is_canonical_native, dumps_canonical, to_jsonable
 from .paths import append_no_follow, checked_output_path
+
+_JSON_ENCODER = json.JSONEncoder(
+    ensure_ascii=False,
+    sort_keys=True,
+    separators=(",", ":"),
+    allow_nan=False,
+)
+
+
+def hash_json_stream(value: Any) -> str:
+    """Return the SHA-256 of ``value``'s canonical JSON encoding, streamed.
+
+    The result is identical to
+    ``hashlib.sha256(dumps_canonical(value).encode("utf-8")).hexdigest()``, but
+    the canonical text is fed to the hasher in chunks instead of being built as
+    one full string, so a large payload (a matrix, say) never has to be
+    materialised in memory before it is hashed.
+    """
+    payload = value if _is_canonical_native(value) else to_jsonable(value)
+    digest = hashlib.sha256()
+    for chunk in _JSON_ENCODER.iterencode(payload):
+        digest.update(chunk.encode("utf-8"))
+    return digest.hexdigest()
 
 
 class AuditLog:
@@ -65,7 +88,7 @@ def audited_call(
     """Return the operation result even if its best-effort audit write fails."""
 
     audit_payload = audit_details if audit_details is not None else {"args": args, "kwargs": kwargs}
-    digest = hashlib.sha256(dumps_canonical(audit_payload).encode("utf-8")).hexdigest()
+    digest = hash_json_stream(audit_payload)
     try:
         result = func(*args, **kwargs)
     except Exception as exc:
