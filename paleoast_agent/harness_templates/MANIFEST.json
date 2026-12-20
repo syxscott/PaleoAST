@@ -12,6 +12,11 @@
       "size": 549
     },
     {
+      "path": "claude-code/.claude-plugin/marketplace.json",
+      "sha256": "f33aca68e4e270bfcc36591fb0d64aa188dfd2cd6b5cd1fdfd840c32d936778b",
+      "size": 309
+    },
+    {
       "path": "claude-code/.claude-plugin/plugin.json",
       "sha256": "29ba8d356bf4dca33274d381afde8a168e51e09b4f6c895d78152a6673cc1733",
       "size": 410
@@ -22,9 +27,24 @@
       "size": 165
     },
     {
+      "path": "claude-code/commands/paleoast-analyze.md",
+      "sha256": "1cad152fa920d4f78f2b300d0c4f4b2065eb6cdae563a05d823f5db05a111cfb",
+      "size": 287
+    },
+    {
+      "path": "claude-code/commands/paleoast-approve.md",
+      "sha256": "6dc8d5ecba4000c37bc21f48544821acaf0e219fa7f91fea37a8f707407db529",
+      "size": 251
+    },
+    {
       "path": "claude-code/skills/paleoast/SKILL.md",
       "sha256": "0ec036a20f413e7ae9a2983712af979b345beab8baabce366fecee3dfdb28324",
       "size": 2465
+    },
+    {
+      "path": "codex/.codex-plugin/plugin.json",
+      "sha256": "5ba27d57e662a70eec4bd45a7e29858877b73738fe45f4f7fce64388b0e8ea06",
+      "size": 222
     },
     {
       "path": "codex/config.toml",
