@@ -14,6 +14,7 @@ import importlib.util
 import ipaddress
 import json
 import os
+import platform
 import shutil
 import sys
 import tomllib
@@ -25,7 +26,15 @@ from .errors import AgentError
 from .jsoncodec import dumps_canonical, loads_strict
 from .paths import atomic_write_text
 
-CLIENT_IDS = ("claude-code", "codex", "workbuddy", "minimax-code")
+CLIENT_IDS = (
+    "claude-code",
+    "codex",
+    "workbuddy",
+    "minimax-code",
+    "cursor",
+    "vscode",
+    "claude-desktop",
+)
 # WorkBuddy Code IDE has shipped under two directory names.  The newer
 # ``.codebuddy`` wins, but an existing ``.workbuddy`` install must keep
 # working, so detection looks at both.
@@ -37,11 +46,70 @@ def _home() -> Path:
     return Path.home()
 
 
+def _appdata() -> Path | None:
+    """Return the Windows %APPDATA% directory when it is set."""
+
+    value = os.environ.get("APPDATA")
+    return Path(value) if value else None
+
+
+def _vscode_user_config_dir() -> Path:
+    """Return the platform-specific VS Code user config directory."""
+
+    system = platform.system()
+    if system == "Windows":
+        base = _appdata() or (_home() / "AppData" / "Roaming")
+        return base / "Code" / "User"
+    if system == "Darwin":
+        return _home() / "Library" / "Application Support" / "Code" / "User"
+    return _home() / ".config" / "Code" / "User"
+
+
+def _claude_desktop_user_config_dir() -> Path:
+    """Return the platform-specific Claude Desktop user config directory."""
+
+    system = platform.system()
+    if system == "Windows":
+        base = _appdata() or (_home() / "AppData" / "Roaming")
+        return base / "Claude"
+    if system == "Darwin":
+        return _home() / "Library" / "Application Support" / "Claude"
+    return _home() / ".config" / "Claude"
+
+
 def workbuddy_config_candidates() -> list[Path]:
     """Return every user-level file a WorkBuddy build may read, best first."""
 
     home = _home()
     return [home / name / "mcp.json" for name in WORKBUDDY_CONFIG_DIRS]
+
+
+def _detected_clients() -> set[str]:
+    """Probe the machine for the MCP clients that appear to be installed."""
+
+    home = _home()
+    found: set[str] = set()
+    if shutil.which("claude") or (home / ".claude.json").exists():
+        found.add("claude-code")
+    if shutil.which("codex") or (home / ".codex" / "config.toml").exists():
+        found.add("codex")
+    if any((home / name).exists() for name in WORKBUDDY_CONFIG_DIRS):
+        found.add("workbuddy")
+    if (home / ".minimax").exists():
+        found.add("minimax-code")
+    if shutil.which("cursor") or (home / ".cursor").exists():
+        found.add("cursor")
+    if shutil.which("code") or (home / ".vscode").exists() or _vscode_user_config_dir().exists():
+        found.add("vscode")
+    if _claude_desktop_user_config_dir().exists():
+        found.add("claude-desktop")
+    return found
+
+
+def detect_clients() -> list[str]:
+    """Return the sorted list of MCP clients detected on this machine."""
+
+    return sorted(client for client in CLIENT_IDS if client in _detected_clients())
 
 
 def config_path(
@@ -61,7 +129,7 @@ def config_path(
         raise AgentError("invalid_client", f"Unknown MCP client: {client}")
     if scope not in {"user", "project"}:
         raise AgentError("invalid_scope", "scope must be 'user' or 'project'")
-    if client in {"workbuddy", "minimax-code"} and scope == "project":
+    if client in {"workbuddy", "minimax-code", "claude-desktop"} and scope == "project":
         raise AgentError("invalid_scope", f"{client} reads only the user-level config")
     if override is not None:
         return Path(override)
@@ -76,7 +144,13 @@ def config_path(
         if not codebuddy.exists() and workbuddy.exists():
             return workbuddy
         return codebuddy
-    return _home() / ".minimax" / "mcp.json"
+    if client == "minimax-code":
+        return _home() / ".minimax" / "mcp.json"
+    if client == "cursor":
+        return base / ".cursor" / "mcp.json" if scope == "project" else _home() / ".cursor" / "mcp.json"
+    if client == "vscode":
+        return base / ".vscode" / "mcp.json" if scope == "project" else _vscode_user_config_dir() / "mcp.json"
+    return _claude_desktop_user_config_dir() / "claude_desktop_config.json"
 
 
 def resolve_mcp_command(explicit: str | None = None) -> list[str]:
@@ -470,7 +544,7 @@ def _client_candidates(client: str, project_root: Path | str | None) -> list[Pat
         # returned first by ``config_path``.
         return workbuddy_config_candidates()
     candidates = [config_path(client, scope="user", project_root=project_root)]
-    if project_root is not None and client in {"claude-code", "codex"}:
+    if project_root is not None and client in {"claude-code", "codex", "cursor", "vscode"}:
         candidates.append(config_path(client, scope="project", project_root=project_root))
     return candidates
 

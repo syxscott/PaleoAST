@@ -50,3 +50,15 @@ def test_docs_cover_all_four_harnesses() -> None:
     readme = (HARNESS / "README.md").read_text(encoding="utf-8")
     for name in ("claude-code", "codex", "workbuddy", "minimax-code"):
         assert name in readme
+
+
+EXPECTED_TEMPLATE_CLIENTS = ("claude-code", "codex", "workbuddy", "minimax-code")
+
+
+def test_expected_client_list_matches_supported_clients() -> None:
+    from paleoast_agent.harness import CLIENT_IDS
+
+    for client in EXPECTED_TEMPLATE_CLIENTS:
+        assert client in CLIENT_IDS
+        assert (HARNESS / client).is_dir()
+    assert set(EXPECTED_TEMPLATE_CLIENTS) < set(CLIENT_IDS)

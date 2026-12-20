@@ -371,3 +371,130 @@ def test_cli_doctor_config_path_override(project: Path, home: Path, capsys: pyte
     checks = {item["name"]: item for item in payload["checks"]}
     assert checks["client:claude-code"]["ok"] is True
     assert str(custom) in checks["client:claude-code"]["detail"]
+
+
+def test_config_paths_new_clients(home: Path, project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(harness.platform, "system", lambda: "Linux")
+    assert harness.config_path("cursor", project_root=project) == home / ".cursor" / "mcp.json"
+    assert harness.config_path("cursor", scope="project", project_root=project) == project / ".cursor" / "mcp.json"
+    assert harness.config_path("vscode", project_root=project) == home / ".config" / "Code" / "User" / "mcp.json"
+    assert harness.config_path("vscode", scope="project", project_root=project) == project / ".vscode" / "mcp.json"
+    assert (
+        harness.config_path("claude-desktop", project_root=project)
+        == home / ".config" / "Claude" / "claude_desktop_config.json"
+    )
+
+
+def test_vscode_and_claude_desktop_windows_paths(
+    home: Path, project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    appdata = tmp_path / "AppData" / "Roaming"
+    monkeypatch.setenv("APPDATA", str(appdata))
+    monkeypatch.setattr(harness.platform, "system", lambda: "Windows")
+    assert harness.config_path("vscode", project_root=project) == appdata / "Code" / "User" / "mcp.json"
+    assert (
+        harness.config_path("claude-desktop", project_root=project) == appdata / "Claude" / "claude_desktop_config.json"
+    )
+
+
+def test_vscode_and_claude_desktop_macos_paths(home: Path, project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(harness.platform, "system", lambda: "Darwin")
+    assert (
+        harness.config_path("vscode", project_root=project)
+        == home / "Library" / "Application Support" / "Code" / "User" / "mcp.json"
+    )
+    assert (
+        harness.config_path("claude-desktop", project_root=project)
+        == home / "Library" / "Application Support" / "Claude" / "claude_desktop_config.json"
+    )
+
+
+def test_claude_desktop_project_scope_raises_invalid_scope(home: Path, project: Path) -> None:
+    with pytest.raises(AgentError) as caught:
+        harness.config_path("claude-desktop", scope="project", project_root=project)
+    assert caught.value.code == "invalid_scope"
+
+
+@pytest.fixture
+def detect_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    directory = tmp_path / "detect-home"
+    directory.mkdir()
+    monkeypatch.setattr(harness, "_home", lambda: directory)
+    monkeypatch.setattr(harness.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(harness.shutil, "which", lambda _name: None)
+    return directory
+
+
+def test_detect_clients_finds_config_dirs(detect_home: Path) -> None:
+    (detect_home / ".claude.json").write_text("{}", encoding="utf-8")
+    (detect_home / ".codex").mkdir()
+    (detect_home / ".codex" / "config.toml").write_text("", encoding="utf-8")
+    (detect_home / ".cursor").mkdir()
+    (detect_home / ".vscode").mkdir()
+    assert harness.detect_clients() == ["claude-code", "codex", "cursor", "vscode"]
+
+
+def test_detect_clients_uses_which(detect_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    found = {"claude", "codex", "cursor", "code"}
+    monkeypatch.setattr(harness.shutil, "which", lambda name: f"/usr/bin/{name}" if name in found else None)
+    assert harness.detect_clients() == ["claude-code", "codex", "cursor", "vscode"]
+
+
+def test_detect_clients_empty_when_nothing_present(detect_home: Path) -> None:
+    assert harness.detect_clients() == []
+
+
+def test_detect_clients_workbuddy_dirs_and_claude_desktop(detect_home: Path) -> None:
+    (detect_home / ".workbuddy").mkdir()
+    (detect_home / ".config" / "Claude").mkdir(parents=True)
+    assert harness.detect_clients() == ["claude-desktop", "workbuddy"]
+
+
+def test_cli_setup_detect_writes_only_detected(
+    project: Path, detect_home: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from paleoast_agent.cli import main
+
+    (detect_home / ".cursor").mkdir()
+    assert main(["setup", "--project", str(project), "--detect"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["client"] == "cursor"
+    assert (detect_home / ".cursor" / "mcp.json").is_file()
+
+
+def test_cli_setup_detect_is_the_default(project: Path, detect_home: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    from paleoast_agent.cli import main
+
+    (detect_home / ".cursor").mkdir()
+    assert main(["setup", "--project", str(project)]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["client"] == "cursor"
+
+
+def test_cli_setup_all_writes_every_client(
+    project: Path, detect_home: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from paleoast_agent.cli import main
+
+    assert main(["setup", "--all", "--project", str(project)]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert [item["client"] for item in payload["results"]] == list(harness.CLIENT_IDS)
+
+
+def test_cli_setup_falls_back_when_nothing_detected(
+    project: Path, detect_home: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from paleoast_agent.cli import main
+
+    assert main(["setup", "--project", str(project)]) == 0
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert [item["client"] for item in payload["results"]] == ["claude-code", "codex", "workbuddy", "minimax-code"]
+    assert "no_clients_detected" in captured.err
+
+
+def test_doctor_includes_new_clients(project: Path, detect_home: Path) -> None:
+    report = harness.doctor(project)
+    names = {item["name"] for item in report["checks"]}
+    for client in ("cursor", "vscode", "claude-desktop"):
+        assert f"client:{client}" in names

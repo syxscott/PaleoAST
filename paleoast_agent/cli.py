@@ -15,7 +15,15 @@ from .audit import audited_call
 from .bridge_client import BridgeClient
 from .catalog import CatalogService
 from .errors import AgentError
-from .harness import CLIENT_IDS, doctor, install, print_config, verify_client, verify_client_config
+from .harness import (
+    CLIENT_IDS,
+    detect_clients,
+    doctor,
+    install,
+    print_config,
+    verify_client,
+    verify_client_config,
+)
 from .job_store import JobStore
 from .jobs import JobManager, _validated_seed
 from .jsoncodec import loads_strict
@@ -228,6 +236,13 @@ def build_parser() -> argparse.ArgumentParser:
     setup.add_argument(
         "--client", action="append", choices=CLIENT_IDS, default=[], help="Client to configure; repeatable"
     )
+    mode = setup.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--detect",
+        action="store_true",
+        help="Configure the clients detected on this machine (default when no client is named)",
+    )
+    mode.add_argument("--all", action="store_true", help="Configure every supported client")
     setup.add_argument("--scope", choices=("user", "project"), default="user", help="Config scope")
     setup.add_argument("--mcp-command", default=None, help="Explicit MCP server executable")
     setup.add_argument("--dry-run", action="store_true", help="Print the result without writing")
@@ -584,8 +599,33 @@ def _dispatch(args: argparse.Namespace) -> Any:
     if args.command == "verify-client":
         return verify_client_config(args.client, args.project, scope=args.scope)
     if args.command == "setup":
-        clients = args.client or list(CLIENT_IDS)
         command = [args.mcp_command] if args.mcp_command else None
+        if args.client:
+            clients = args.client
+        elif args.all:
+            clients = list(CLIENT_IDS)
+        else:
+            clients = detect_clients()
+            if not clients:
+                print(
+                    json.dumps(
+                        {
+                            "code": "no_clients_detected",
+                            "message": (
+                                "No MCP clients were detected; falling back to the default set: "
+                                + ", ".join(CLIENT_IDS[:4])
+                            ),
+                            "details": {"fallback_clients": list(CLIENT_IDS[:4])},
+                            "retryable": False,
+                            "traceback": None,
+                        },
+                        ensure_ascii=False,
+                        sort_keys=True,
+                        allow_nan=False,
+                    ),
+                    file=sys.stderr,
+                )
+                clients = list(CLIENT_IDS[:4])
         results = []
         for client in clients:
             if args.print_only:
