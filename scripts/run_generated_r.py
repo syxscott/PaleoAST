@@ -115,10 +115,12 @@ def run_generated_r(
     dict
         {"status", "script", "output", "returncode", "stderr"} where
 
-        * "status" is one of "ok", "rscript_not_found", "rscript_failed" or
-          "no_script";
+        * "status" is one of "ok" (ran and wrote the figure),
+          "rscript_not_found" (no executable), "rscript_failed" (ran and
+          failed) or "no_script" (defensive: the generator produced nothing to
+          run, which normal input cannot trigger);
         * "script" is the path of the generated .R file;
-        * "output" is the path of the produced PDF, or None;
+        * "output" is the path of the produced PDF -- not stdout -- or None;
         * "returncode" is R's exit code, or None when R never ran;
         * "stderr" is R's stderr (or the reason R never ran).
     """

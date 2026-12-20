@@ -382,9 +382,10 @@ jobs:
           PY
 
       - name: Install R packages for the generated R export
-        # The generated PCA score plot needs ggplot2; RColorBrewer and ggrepel
-        # are installed alongside it so a script that uses them does not fail
-        # on a package the runner never had.
+        # Only ggplot2 is used by the current PCA score-plot script.
+        # RColorBrewer and ggrepel are installed as well because the phase-2
+        # brief requires them as protection for future exporters; nothing in
+        # the current script references them yet.
         run: |
           sudo R -e "install.packages(c('ggplot2','RColorBrewer','ggrepel'), repos='https://cloud.r-project.org', Ncpus=4)"
 
@@ -397,11 +398,13 @@ jobs:
       - name: Run cross-validation tests
         # These compare PaleoAST against values the R packages compute *during*
         # this run -- there are no precomputed expectations in the suite, which
-        # is the point. `-rs` shows why anything skipped: a missing rpy2 or a
-        # missing CRAN package shows up as a skip reason rather than as a
-        # silent pass.
+        # is the point. tests/test_r_export_ci.py runs here too: its real-R test
+        # needs ggplot2, which only this job installs, so the main test job
+        # (pytest tests/ -m "not cross_validation") skips it. `-rs` shows why
+        # anything skipped: a missing rpy2 or a missing CRAN package shows up as
+        # a skip reason rather than as a silent pass.
         run: |
-          pytest tests/cross_validation/ -v --tb=short -rs
+          pytest tests/cross_validation/ tests/test_r_export_ci.py -v --tb=short -rs
 
   # =========================================================================
   # Package Build & Import Smoke Test (NON-editable install)
