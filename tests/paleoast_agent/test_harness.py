@@ -29,6 +29,9 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     directory = tmp_path / "home"
     directory.mkdir()
     monkeypatch.setattr(harness, "_home", lambda: directory)
+    # VS Code and Claude Desktop user configs live under %APPDATA% on Windows;
+    # keep those inside tmp_path so a failing test cannot touch the real profile.
+    monkeypatch.setattr(harness, "_appdata", lambda: directory / "AppData")
     return directory
 
 
@@ -390,6 +393,9 @@ def test_vscode_and_claude_desktop_windows_paths(
 ) -> None:
     appdata = tmp_path / "AppData" / "Roaming"
     monkeypatch.setenv("APPDATA", str(appdata))
+    # The home fixture redirects _appdata into tmp_path; this test asserts the
+    # Windows branch of config_path, so point _appdata at its own APPDATA.
+    monkeypatch.setattr(harness, "_appdata", lambda: appdata)
     monkeypatch.setattr(harness.platform, "system", lambda: "Windows")
     assert harness.config_path("vscode", project_root=project) == appdata / "Code" / "User" / "mcp.json"
     assert (
@@ -512,21 +518,57 @@ def test_vscode_config_uses_servers_key(project: Path) -> None:
     assert "mcpServers" not in printed
 
 
-def test_setup_client_and_all_are_mutually_exclusive(project: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_setup_client_and_all_are_mutually_exclusive(
+    project: Path, home: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     from paleoast_agent.cli import main
 
-    assert main(["setup", "--project", str(project), "--client", "cursor", "--all"]) == 2
-    capsys.readouterr()
+    for extra in (["--all"], ["--detect"]):
+        assert main(["setup", "--project", str(project), "--client", "cursor", *extra]) == 2
+        captured = capsys.readouterr()
+        assert "invalid_arguments" in captured.err, extra
+        assert not (home / ".cursor" / "mcp.json").exists(), extra
+        assert not (project / ".cursor" / "mcp.json").exists(), extra
+
+    assert main(["setup", "--project", str(project), "--client", "cursor", "--detect"]) == 2
+    assert "invalid_arguments" in capsys.readouterr().err
+    assert not (home / ".cursor" / "mcp.json").exists()
 
 
 def test_setup_project_scope_skips_user_only_clients(
-    project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    project: Path, home: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     import paleoast_agent.cli as cli
 
     monkeypatch.setattr(cli, "detect_clients", lambda: ["claude-desktop", "claude-code"])
 
     assert cli.main(["setup", "--project", str(project), "--scope", "project"]) == 0
-    payload = json.loads(capsys.readouterr().out)
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
     items = payload.get("results", [payload])
     assert [item["client"] for item in items] == ["claude-code"]
+    assert "scope_skipped" in captured.err
+    assert not (home / ".claude.json").exists()
+    assert (project / ".mcp.json").is_file()
+
+
+def test_setup_all_scope_project_writes_only_project_configs(project: Path, home: Path) -> None:
+    from paleoast_agent.cli import main
+
+    assert main(["setup", "--project", str(project), "--all", "--scope", "project"]) == 0
+    assert (project / ".mcp.json").is_file()
+    assert (project / ".codex" / "config.toml").is_file()
+    assert (project / ".cursor" / "mcp.json").is_file()
+    assert (project / ".vscode" / "mcp.json").is_file()
+    assert not (home / ".claude.json").exists()
+    assert not (home / ".codebuddy" / "mcp.json").exists()
+    assert not (home / ".minimax" / "mcp.json").exists()
+
+
+def test_render_vscode_merges_existing_servers_key(project: Path) -> None:
+    existing = json.dumps({"servers": {"other": {"command": "other"}}})
+    text = harness.render_config("vscode", project, command=["paleoast-agent-mcp"], existing=existing)
+    data = json.loads(text)
+    assert data["servers"]["other"] == {"command": "other"}
+    assert data["servers"]["paleoast"]["command"] == "paleoast-agent-mcp"
+    assert "mcpServers" not in data

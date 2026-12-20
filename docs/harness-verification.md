@@ -10,6 +10,12 @@ WorkBuddy, MiniMax Code, Cursor, VS Code, and Claude Desktop.
 - A project exported from the GUI (**File > Export Agent Project...**) or
   created with `paleoast-agent project create`.
 - The `paleoast-agent-mcp` executable on PATH.
+- A PaleoAST server entry already written into each client you want to verify.
+  `verify-client` only reads the client config; it never creates one. Run
+  `paleoast-agent setup --project <path> --client <id>` first (default
+  `--scope user`; add `--scope project` for Claude Code, Codex, Cursor, or VS
+  Code). `verify-client` checks the user config first and then the project
+  config for those four clients.
 
 ## Automated sweep
 

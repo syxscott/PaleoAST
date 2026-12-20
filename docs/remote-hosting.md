@@ -1,8 +1,9 @@
 # Remote hosting for the PaleoAST MCP server
 
 The PaleoAST MCP server (`paleoast-agent-mcp`) can serve a project over
-Streamable HTTP or SSE for remote clients. The built-in listener speaks **plain
-HTTP only**, so every public deployment must put TLS in front of it.
+Streamable HTTP or SSE for remote clients. The built-in listener can serve
+plain HTTP or TLS (`--tls-cert`/`--tls-key`). If you do not enable listener TLS,
+every public deployment must put TLS in front of it.
 
 > **Warning: do not expose plain HTTP publicly.**
 > Never bind the server to a public interface or publish a plain-HTTP URL to the
@@ -41,7 +42,8 @@ docker run --rm -p 127.0.0.1:8765:8000 \
 
 `PALEOAST_MCP_TOKEN` is the preferred way to set the static Bearer token;
 `--auth-token` can leak the token through process listings. A non-loopback
-bind requires both a token and at least one `--allowed-host` value.
+bind requires an authentication source (a static token **or** an OIDC issuer)
+plus at least one `--allowed-host` value.
 
 ## 3. Public URL and Host allowlist
 

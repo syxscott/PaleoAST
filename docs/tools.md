@@ -21,6 +21,9 @@ analysis-only session or a client that warns about too many tools.
 
 ## Tools
 
+`project_list` is registered only when the server runs with `--registry`; the
+other tools below are always available in the `full` profile.
+
 | Tool | Read-only | Purpose | Example call |
 |---|---|---|---|
 | `project_list` | yes | List projects in a `--registry` server. | `{"name": "project_list", "arguments": {}}` |

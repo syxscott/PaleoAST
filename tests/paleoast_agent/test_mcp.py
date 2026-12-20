@@ -5,6 +5,7 @@ import builtins
 import hashlib
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -1411,6 +1412,19 @@ def test_core_tools_document_usage_and_examples(server: Any) -> None:
         assert "Example" in description, name
 
 
+def _tool_table_rows() -> dict[str, tuple[str, str]]:
+    """Parse the docs/tools.md table into {tool: (read_only, example_json)}."""
+    rows: dict[str, tuple[str, str]] = {}
+    text = (PROJECT_ROOT / "docs/tools.md").read_text(encoding="utf-8")
+    for line in text.splitlines():
+        match = re.match(r"^\| `([a-z_]+)` \| (yes|no) \|", line)
+        if match is None:
+            continue
+        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        rows[match.group(1)] = (match.group(2), cells[-1].strip("`"))
+    return rows
+
+
 def test_h5_docs_and_verification_script_exist() -> None:
     for relative in ("docs/tools.md", "docs/remote-hosting.md", "docs/harness-verification.md"):
         path = PROJECT_ROOT / relative
@@ -1420,3 +1434,33 @@ def test_h5_docs_and_verification_script_exist() -> None:
     script = PROJECT_ROOT / "scripts/verify_all_harnesses.ps1"
     assert script.is_file()
     assert "verify-client" in script.read_text(encoding="utf-8")
+
+
+def test_tools_doc_covers_every_registered_tool(server: Any) -> None:
+    tools = {tool.name: tool for tool in asyncio.run(server.list_tools())}
+    rows = _tool_table_rows()
+
+    # project_list is registered only in --registry mode, so it is the one
+    # documented tool that the stdio fixture does not expose.
+    assert set(rows) == EXPECTED_TOOLS | {"project_list"}
+    assert set(tools) == EXPECTED_TOOLS
+    assert rows["project_list"][1] == '{"name": "project_list", "arguments": {}}'
+
+
+def test_tools_doc_examples_match_schema_and_read_only_flags(server: Any) -> None:
+    tools = {tool.name: tool for tool in asyncio.run(server.list_tools())}
+    rows = _tool_table_rows()
+
+    for name, (read_only, example) in rows.items():
+        payload = json.loads(example.replace("{...}", "{}"))
+        assert payload["name"] == name, name
+        if name == "project_list":
+            continue
+        schema = tools[name].inputSchema or {}
+        properties = set(schema.get("properties", {}))
+        unknown = set(payload["arguments"]) - properties
+        assert not unknown, f"{name}: unknown arguments {sorted(unknown)}"
+
+        annotations = tools[name].annotations
+        hint = bool(annotations is not None and annotations.readOnlyHint)
+        assert hint is (read_only == "yes"), name
