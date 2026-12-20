@@ -381,6 +381,19 @@ jobs:
           print("all four reference R packages import through rpy2")
           PY
 
+      - name: Install R packages for the generated R export
+        # The generated PCA score plot needs ggplot2; RColorBrewer and ggrepel
+        # are installed alongside it so a script that uses them does not fail
+        # on a package the runner never had.
+        run: |
+          sudo R -e "install.packages(c('ggplot2','RColorBrewer','ggrepel'), repos='https://cloud.r-project.org', Ncpus=4)"
+
+      - name: Run the generated R export
+        # Proves the generated .R script actually runs under R, not just that
+        # its source text looks right. Same R environment as the tests above.
+        run: |
+          python scripts/run_generated_r.py --out /tmp/paleoast-r-export
+
       - name: Run cross-validation tests
         # These compare PaleoAST against values the R packages compute *during*
         # this run -- there are no precomputed expectations in the suite, which
