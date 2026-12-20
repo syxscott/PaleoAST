@@ -25,7 +25,7 @@ def _load_script(name: str):
 
 def test_manifest_declares_required_fields() -> None:
     payload = json.loads((MCPB_DIR / "manifest.json").read_text(encoding="utf-8"))
-    assert payload["manifest_version"] == "0.3"
+    assert payload["manifest_version"] == "0.4"
     assert payload["name"] == "paleoast-agent"
     assert payload["description"]
     assert payload["author"]["name"]

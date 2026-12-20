@@ -100,10 +100,12 @@ The `mcpb/` directory holds a [MCP Bundle (MCPB)](https://github.com/modelcontex
 descriptor for the PaleoAST Agent. It is a packaging convenience, not a
 replacement for the desktop application or the container image:
 
-- `mcpb/manifest.json` declares `manifest_version` `0.3`, the `uv` server type,
-  and the `server/entry.py` entry point.
+- `mcpb/manifest.json` declares `manifest_version` `0.4` (required for the
+  `uv` server type), and the `server/entry.py` entry point.
 - `mcpb/pyproject.toml` depends on `paleoast[agent]` and exposes the
-  `paleoast-agent-mcp` console script.
+  `paleoast-agent-mcp` console script. The bundle is a template until
+  `paleoast` is published to PyPI or installed from a local wheel; the `uv`
+  runtime cannot resolve a bare `paleoast[agent]` from PyPI today.
 - `mcpb/server/entry.py` runs `paleoast_agent.mcp.main`.
 
 Build the bundle (a single `.mcpb` zip) with:

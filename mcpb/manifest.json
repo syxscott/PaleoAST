@@ -1,5 +1,5 @@
 {
-  "manifest_version": "0.3",
+  "manifest_version": "0.4",
   "name": "paleoast-agent",
   "version": "1.2.0",
   "description": "PaleoAST Agent - paleontological statistics MCP server",

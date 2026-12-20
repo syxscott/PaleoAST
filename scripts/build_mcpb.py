@@ -20,7 +20,7 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
-MANIFEST_VERSION = "0.3"
+MANIFEST_VERSION = "0.4"
 MANIFEST_NAME = "manifest.json"
 SERVER_TYPE = "uv"
 REQUIRED_TOP_LEVEL = ("manifest_version", "name", "version", "description", "author", "server")
