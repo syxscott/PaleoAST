@@ -42,6 +42,11 @@ WORKBUDDY_CONFIG_DIRS = (".codebuddy", ".workbuddy")
 SERVER_NAME = "paleoast"
 
 
+def _servers_key(client: str) -> str:
+    # VS Code uses "servers"; the other JSON clients use "mcpServers".
+    return "servers" if client == "vscode" else "mcpServers"
+
+
 def _home() -> Path:
     return Path.home()
 
@@ -230,9 +235,10 @@ def render_config(
             raise AgentError("invalid_config", "Existing config must be a JSON object")
     else:
         data = {}
-    servers = data.setdefault("mcpServers", {})
+    key = _servers_key(client)
+    servers = data.setdefault(key, {})
     if not isinstance(servers, dict):
-        raise AgentError("invalid_config", "Existing config has a non-object mcpServers value")
+        raise AgentError("invalid_config", f"Existing config has a non-object {key} value")
     servers[SERVER_NAME] = entry
     return dumps_canonical(data) + "\n"
 
@@ -272,7 +278,7 @@ def print_config(client: str, project_root: Path | str, *, command: list[str] | 
         return _toml_block(entry)
     if client not in CLIENT_IDS:
         raise AgentError("invalid_client", f"Unknown MCP client: {client}")
-    return dumps_canonical({"mcpServers": {SERVER_NAME: entry}}) + "\n"
+    return dumps_canonical({_servers_key(client): {SERVER_NAME: entry}}) + "\n"
 
 
 def _check(
@@ -301,7 +307,7 @@ def _config_has_entry(client: str, path: Path) -> bool:
         data = loads_strict(path.read_text(encoding="utf-8"))
     except AgentError:
         return False
-    servers = data.get("mcpServers") if isinstance(data, dict) else None
+    servers = data.get(_servers_key(client)) if isinstance(data, dict) else None
     return isinstance(servers, dict) and SERVER_NAME in servers
 
 
@@ -425,7 +431,7 @@ def _client_entry(client: str, path: Path) -> tuple[str, list[str]] | None:
             data = loads_strict(text)
         except AgentError:
             return None
-        servers = data.get("mcpServers") if isinstance(data, dict) else None
+        servers = data.get(_servers_key(client)) if isinstance(data, dict) else None
     if not isinstance(servers, dict):
         return None
     entry = servers.get(SERVER_NAME)

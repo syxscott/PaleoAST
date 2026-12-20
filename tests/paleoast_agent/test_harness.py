@@ -498,3 +498,15 @@ def test_doctor_includes_new_clients(project: Path, detect_home: Path) -> None:
     names = {item["name"] for item in report["checks"]}
     for client in ("cursor", "vscode", "claude-desktop"):
         assert f"client:{client}" in names
+
+
+def test_vscode_config_uses_servers_key(project: Path) -> None:
+    text = harness.render_config("vscode", project, command=["paleoast-agent-mcp"])
+    data = json.loads(text)
+    assert "servers" in data
+    assert "mcpServers" not in data
+    assert data["servers"]["paleoast"]["command"] == "paleoast-agent-mcp"
+
+    printed = json.loads(harness.print_config("vscode", project, command=["paleoast-agent-mcp"]))
+    assert "servers" in printed
+    assert "mcpServers" not in printed
