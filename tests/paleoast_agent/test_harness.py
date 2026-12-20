@@ -528,5 +528,5 @@ def test_setup_project_scope_skips_user_only_clients(
 
     assert cli.main(["setup", "--project", str(project), "--scope", "project"]) == 0
     payload = json.loads(capsys.readouterr().out)
-    items = payload["results"] if "results" in payload else [payload]
+    items = payload.get("results", [payload])
     assert [item["client"] for item in items] == ["claude-code"]
