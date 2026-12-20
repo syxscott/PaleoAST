@@ -739,7 +739,12 @@ def build_server(
     @tool(read_only=True)
     @audited("project_inspect")
     def project_inspect() -> ProjectSummary:
-        """Return a compact project summary without exposing the full matrix."""
+        """Return a compact project summary without exposing the full matrix.
+
+        When to use: confirm the bound project, its shape, revision, and run count before any analysis.
+        When not to use: to read matrix values or metadata details; read the project resources or data_summary instead.
+        Example: call with no arguments to confirm the project is bound.
+        """
         return ProjectStore(resolve_project()).summary()
 
     @tool()
@@ -762,7 +767,12 @@ def build_server(
     @tool(read_only=True)
     @audited("data_summary")
     def data_summary() -> DataSummary:
-        """Return project shape plus metadata counts without returning raw matrix values."""
+        """Return project shape plus metadata counts without returning raw matrix values.
+
+        When to use: check dimensions and how many specimens or columns carry metadata.
+        When not to use: to fetch the matrix itself; read the project/data resource instead.
+        Example: call with no arguments after project_inspect to plan an analysis.
+        """
         store = ProjectStore(resolve_project())
         project = store.load()
         return cast(
@@ -784,13 +794,23 @@ def build_server(
     @tool(read_only=True)
     @audited("catalog_describe", requires_project=False)
     def catalog_describe(name: str) -> CatalogDetail:
-        """Describe an analysis, including a JSON Schema for its parameters."""
+        """Describe an analysis, including a JSON Schema for its parameters.
+
+        When to use: before analysis_run to learn the required parameter names and types.
+        When not to use: to list analyses; use catalog_list for names and categories.
+        Example: describe "pca" to see its parameter schema, then run it.
+        """
         return catalog_service.describe(name)
 
     @tool()
     @audited("snapshot_create")
     def snapshot_create(snapshot_id: str) -> dict[str, Any]:
-        """Create an immutable base snapshot of the bound project."""
+        """Create an immutable base snapshot of the bound project.
+
+        When to use: capture a stable baseline before any analysis or working copy.
+        When not to use: to edit or run analysis; snapshot_work creates the writable copy.
+        Example: create "base_001", then snapshot_work from it.
+        """
         return SnapshotService(ProjectStore(resolve_project())).create(snapshot_id)
 
     @tool()
@@ -811,7 +831,12 @@ def build_server(
         seed: int | None = None,
         timeout_s: float | None = None,
     ) -> JobSubmitted:
-        """Start one typed analysis job; call catalog_describe first for the parameter JSON Schema."""
+        """Start one typed analysis job; call catalog_describe first for the parameter JSON Schema.
+
+        When to use: run a named PaleoAST analysis on a working snapshot in the background.
+        When not to use: for multi-step recipes; use workflow_run, or read results with result_read.
+        Example: run "pca" with params {} on "agent_001" and poll job_status.
+        """
         return {"job_id": jobs.submit(working_snapshot_id, analysis, params, seed, timeout_s=timeout_s)}
 
     @tool()
@@ -828,7 +853,12 @@ def build_server(
     @tool(read_only=True)
     @audited("job_status")
     def job_status(job_id: str) -> JobStatus:
-        """Return compact status, progress, and result summaries for a job."""
+        """Return compact status, progress, and result summaries for a job.
+
+        When to use: poll a job_id from analysis_run or workflow_run until it reaches a terminal state.
+        When not to use: to fetch full result data; use result_read once the job succeeds.
+        Example: poll "job_id" until status is "succeeded" or "failed".
+        """
         return _compact_job_status(jobs.status(job_id))
 
     @tool(destructive=True)
@@ -911,7 +941,12 @@ def build_server(
     @tool(read_only=True)
     @audited("result_read")
     def result_read(working_snapshot_id: str, run_id: str) -> ResultRead:
-        """Return a compact run record and the URI of its full result resource."""
+        """Return a compact run record and the URI of its full result resource.
+
+        When to use: read a finished run summary and locate its full result resource.
+        When not to use: to start analysis; use analysis_run, or read artifacts with artifact_read.
+        Example: read run "run_001" from working snapshot "agent_001".
+        """
         snapshot_root = _snapshot_root(resolve_project(), working_snapshot_id)
         record = _read_result(snapshot_root, run_id)
         return cast(
@@ -967,13 +1002,23 @@ def build_server(
     @tool(read_only=True)
     @audited("patch_preview")
     def patch_preview(patch_id: str) -> dict[str, Any]:
-        """Preview patch operations, hashes, run summaries, figures, and warnings."""
+        """Preview patch operations, hashes, run summaries, figures, and warnings.
+
+        When to use: review exactly what a patch will change before requesting approval.
+        When not to use: to apply the patch; use patch_request_apply after the GUI shows the preview.
+        Example: preview "patch_001" and inspect its operations and warnings.
+        """
         return PatchService.preview(resolve_project(), patch_id)
 
     @tool(destructive=True)
     @audited("patch_request_apply")
     def patch_request_apply(patch_id: str) -> dict[str, Any]:
-        """Ask the running GUI Bridge for human approval before applying a patch."""
+        """Ask the running GUI Bridge for human approval before applying a patch.
+
+        When to use: after the user has reviewed patch_preview and wants the patch applied.
+        When not to use: to apply a patch automatically; a person must approve in the GUI.
+        Example: request approval for "patch_001", then poll approval_status.
+        """
         return BridgeClient(resolve_project()).request("request_apply_patch", {"patch_id": patch_id})
 
     @tool(destructive=True)

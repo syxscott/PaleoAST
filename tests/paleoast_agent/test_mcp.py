@@ -1386,3 +1386,37 @@ def test_data_summary_loads_project_once(server, project_root, monkeypatch):
 
     assert len(calls) == 1
     assert summary["name"] == "demo"
+
+
+TOOLS_WITH_USAGE_EXAMPLES = {
+    "project_inspect",
+    "data_summary",
+    "catalog_describe",
+    "snapshot_create",
+    "analysis_run",
+    "job_status",
+    "result_read",
+    "patch_preview",
+    "patch_request_apply",
+}
+
+
+def test_core_tools_document_usage_and_examples(server: Any) -> None:
+    tools = {tool.name: tool for tool in asyncio.run(server.list_tools())}
+
+    for name in TOOLS_WITH_USAGE_EXAMPLES:
+        description = tools[name].description or ""
+        assert "When to use" in description, name
+        assert "When not to use" in description, name
+        assert "Example" in description, name
+
+
+def test_h5_docs_and_verification_script_exist() -> None:
+    for relative in ("docs/tools.md", "docs/remote-hosting.md", "docs/harness-verification.md"):
+        path = PROJECT_ROOT / relative
+        assert path.is_file(), relative
+        assert "paleoast-agent-mcp" in path.read_text(encoding="utf-8"), relative
+
+    script = PROJECT_ROOT / "scripts/verify_all_harnesses.ps1"
+    assert script.is_file()
+    assert "verify-client" in script.read_text(encoding="utf-8")
