@@ -81,3 +81,20 @@ def test_per_client_quick_starts_exist() -> None:
     vscode = (docs / "vscode.md").read_text(encoding="utf-8")
     assert '"servers"' in vscode
     assert '"mcpServers"' not in vscode
+
+
+def test_claude_code_plugin_package_is_complete() -> None:
+    root = HARNESS / "claude-code"
+    manifest = json.loads((root / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
+    assert manifest["name"] == "paleoast"
+    marketplace = json.loads((root / ".claude-plugin" / "marketplace.json").read_text(encoding="utf-8"))
+    assert marketplace["plugins"][0]["name"] == "paleoast"
+    assert (root / "commands" / "paleoast-analyze.md").is_file()
+    assert (root / "commands" / "paleoast-approve.md").is_file()
+
+
+def test_codex_plugin_package_is_complete() -> None:
+    manifest = json.loads((HARNESS / "codex" / ".codex-plugin" / "plugin.json").read_text(encoding="utf-8"))
+    assert manifest["name"] == "paleoast"
+    assert manifest["skills"] == "./skills/"
+    assert manifest["mcpServers"] == "./config.toml"

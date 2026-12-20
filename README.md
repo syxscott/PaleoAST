@@ -114,17 +114,33 @@ paleoast-agent --help
 paleoast-agent-mcp --project /path/to/exported-project
 ```
 
-Connect Claude Code, Codex, WorkBuddy Code IDE, or MiniMax Code:
+Connect Claude Code, Codex, Cursor, VS Code, Claude Desktop, WorkBuddy Code
+IDE, or MiniMax Code:
+
+| Client | Quick start | Config |
+|---|---|---|
+| Claude Code | [guide](docs/harnesses/claude-code.md) | .mcp.json / ~/.claude.json |
+| Codex | [guide](docs/harnesses/codex.md) | ~/.codex/config.toml |
+| Cursor | [guide](docs/harnesses/cursor.md) | ~/.cursor/mcp.json |
+| VS Code | [guide](docs/harnesses/vscode.md) | .vscode/mcp.json (servers key) |
+| Claude Desktop | [guide](docs/harnesses/claude-desktop.md) | claude_desktop_config.json |
+| WorkBuddy | [guide](docs/harnesses/workbuddy.md) | ~/.codebuddy/mcp.json |
+| MiniMax Code | [guide](docs/harnesses/minimax-code.md) | ~/.minimax/mcp.json |
 
 ```bash
-paleoast-agent setup --project /path/to/project --client claude-code
+paleoast-agent setup --project /path/to/project          # detect installed clients
+paleoast-agent setup --all --project /path/to/project    # configure every client
 paleoast-agent doctor --project /path/to/project
 ```
 
-Ready-to-adapt configs and skills live in [`harness/`](harness/README.md); the
-step-by-step guide is [`docs/harnesses.md`](docs/harnesses.md). The full
-protocol, project layout, and security model are in
-[`docs/agent-integration.md`](docs/agent-integration.md).
+Ready-to-adapt configs, skills, and plugin packages live in
+[`harness/`](harness/README.md); the step-by-step guide is
+[`docs/harnesses.md`](docs/harnesses.md). The full protocol, project layout,
+and security model are in [`docs/agent-integration.md`](docs/agent-integration.md).
+
+Plugin packages for Claude Code and Codex are included under
+`harness/claude-code` and `harness/codex`; publishing them to a marketplace
+requires an explicit release decision (see `docs/registry-publishing.md`).
 
 A project exported from the GUI is bound automatically. For a project created
 by the CLI or MCP, choose **File > Connect Agent Project...** before asking the
