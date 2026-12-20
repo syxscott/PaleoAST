@@ -1,0 +1,14 @@
+{
+  "manifest_version": "0.3",
+  "name": "paleoast-agent",
+  "version": "1.2.0",
+  "description": "PaleoAST Agent - paleontological statistics MCP server",
+  "author": {
+    "name": "PaleoAST Development Team"
+  },
+  "server": {
+    "type": "uv",
+    "entry_point": "server/entry.py",
+    "pyproject": "pyproject.toml"
+  }
+}

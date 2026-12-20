@@ -1,0 +1,11 @@
+[project]
+name = "paleoast-agent-mcpb"
+version = "1.2.0"
+description = "PaleoAST Agent MCP server packaged as an MCP Bundle (MCPB)"
+requires-python = ">=3.11"
+dependencies = [
+    "paleoast[agent]",
+]
+
+[project.scripts]
+paleoast-agent-mcp = "paleoast_agent.mcp:main"

@@ -26,6 +26,25 @@ validated by the test suite but is not itself a published artifact.
   must be replaced with the real public endpoint before publishing.
 - No secrets, tokens, or credentials may appear in this file.
 
+## Registry readiness check
+
+Before publishing, run the local preflight. It reads `server.json` and
+`pyproject.toml`, never contacts the registry, and never publishes anything:
+
+```bash
+python scripts/check_registry_ready.py
+```
+
+It prints a JSON report (`{"ready": bool, "checks": [...]}`) and exits `0`
+when ready, `1` otherwise. The checks are: `server.json` is valid JSON, `name`
+is a reverse-DNS identifier, `version` matches `pyproject.toml`, `remotes`
+contains a `streamable-http` remote, the remote URL is HTTPS, the URL host is
+not a placeholder (`example.com`, `localhost`, `127.0.0.1`), and no secret
+material appears in the file.
+
+The committed `server.json` intentionally keeps a placeholder URL, so the
+preflight reports `ready: false` until the real public endpoint is set.
+
 ## Official publishing steps
 
 The following steps are informational only. Perform them only after the warning
@@ -75,21 +94,25 @@ so the server name and the remote URL belong to the same publisher.
 - Multiple server names may reference the same remote URL; consumers should
   identify records by server name and version, not by URL.
 
-## MCPB assessment (deferred)
+## MCPB package
 
-The [MCP Bundle (MCPB)](https://github.com/modelcontextprotocol/mcpb)
-format packages a server together with a portable runtime so a host can run it
-without a preinstalled interpreter. PaleoAST is **not** a candidate for MCPB at
-this time, and this is a deliberate deferral rather than an oversight:
+The `mcpb/` directory holds a [MCP Bundle (MCPB)](https://github.com/modelcontextprotocol/mcpb)
+descriptor for the PaleoAST Agent. It is a packaging convenience, not a
+replacement for the desktop application or the container image:
 
-- PaleoAST depends on the Python scientific stack (NumPy, SciPy, pandas,
-  matplotlib, and analysis plugins that pull in scikit-learn and statsmodels).
-  These are large, platform-specific binary wheels.
-- There is no portable Python runtime that bundles this stack for Windows,
-  macOS, and Linux in a single artifact that MCPB hosts can consume.
-- The distributed form that already works is the PyInstaller-frozen desktop
-  application and the slim container image; MCPB would duplicate that effort
-  without a supported runtime to bundle.
+- `mcpb/manifest.json` declares `manifest_version` `0.3`, the `uv` server type,
+  and the `server/entry.py` entry point.
+- `mcpb/pyproject.toml` depends on `paleoast[agent]` and exposes the
+  `paleoast-agent-mcp` console script.
+- `mcpb/server/entry.py` runs `paleoast_agent.mcp.main`.
 
-Revisit MCPB only if the upstream scientific stack publishes a portable runtime
-that the registry hosts support.
+Build the bundle (a single `.mcpb` zip) with:
+
+```bash
+python scripts/build_mcpb.py --output dist/paleoast-agent.mcpb
+```
+
+`build_mcpb` validates the manifest, then zips `mcpb/` into the output and
+returns its path and size. The bundle ships no secrets and no platform-specific
+binaries; the `uv` runtime resolves the Python scientific stack from
+`pyproject.toml` at install time. Nothing is published by this script.
