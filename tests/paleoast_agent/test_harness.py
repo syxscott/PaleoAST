@@ -510,3 +510,23 @@ def test_vscode_config_uses_servers_key(project: Path) -> None:
     printed = json.loads(harness.print_config("vscode", project, command=["paleoast-agent-mcp"]))
     assert "servers" in printed
     assert "mcpServers" not in printed
+
+
+def test_setup_client_and_all_are_mutually_exclusive(project: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    from paleoast_agent.cli import main
+
+    assert main(["setup", "--project", str(project), "--client", "cursor", "--all"]) == 2
+    capsys.readouterr()
+
+
+def test_setup_project_scope_skips_user_only_clients(
+    project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import paleoast_agent.cli as cli
+
+    monkeypatch.setattr(cli, "detect_clients", lambda: ["claude-desktop", "claude-code"])
+
+    assert cli.main(["setup", "--project", str(project), "--scope", "project"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    items = payload["results"] if "results" in payload else [payload]
+    assert [item["client"] for item in items] == ["claude-code"]

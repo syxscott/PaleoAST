@@ -17,6 +17,8 @@ from .catalog import CatalogService
 from .errors import AgentError
 from .harness import (
     CLIENT_IDS,
+    DEFAULT_CLIENTS,
+    PROJECT_SCOPE_CLIENTS,
     detect_clients,
     doctor,
     install,
@@ -233,10 +235,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     setup = subparsers.add_parser("setup", help="Write MCP client configuration for a project")
     setup.add_argument("--project", type=Path, required=True, help="Existing PaleoAST project root")
-    setup.add_argument(
+    mode = setup.add_mutually_exclusive_group()
+    mode.add_argument(
         "--client", action="append", choices=CLIENT_IDS, default=[], help="Client to configure; repeatable"
     )
-    mode = setup.add_mutually_exclusive_group()
     mode.add_argument(
         "--detect",
         action="store_true",
@@ -495,6 +497,57 @@ def _approval_wait(root: Path, approval_id: str, timeout_s: float | None) -> dic
         index += 1
 
 
+def _setup_clients(args: argparse.Namespace) -> list[str]:
+    if args.client:
+        clients = list(args.client)
+    elif args.all:
+        clients = list(CLIENT_IDS)
+    else:
+        clients = detect_clients()
+        if not clients:
+            print(
+                json.dumps(
+                    {
+                        "code": "no_clients_detected",
+                        "message": (
+                            "No MCP clients were detected; falling back to the default set: "
+                            + ", ".join(DEFAULT_CLIENTS)
+                        ),
+                        "details": {"fallback_clients": list(DEFAULT_CLIENTS)},
+                        "retryable": False,
+                        "traceback": None,
+                    },
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    allow_nan=False,
+                ),
+                file=sys.stderr,
+            )
+            clients = list(DEFAULT_CLIENTS)
+    if args.scope == "project":
+        skipped = [client for client in clients if client not in PROJECT_SCOPE_CLIENTS]
+        if skipped:
+            print(
+                json.dumps(
+                    {
+                        "code": "scope_skipped",
+                        "message": "These clients do not support project scope and were skipped: " + ", ".join(skipped),
+                        "details": {"clients": skipped},
+                        "retryable": False,
+                        "traceback": None,
+                    },
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    allow_nan=False,
+                ),
+                file=sys.stderr,
+            )
+        clients = [client for client in clients if client in PROJECT_SCOPE_CLIENTS]
+        if not clients:
+            raise AgentError("invalid_scope", "No selected client supports project scope")
+    return clients
+
+
 def _dispatch(args: argparse.Namespace) -> Any:
     if args.command == "project" and args.action == "inspect":
         return ProjectStore(args.root).summary()
@@ -600,32 +653,7 @@ def _dispatch(args: argparse.Namespace) -> Any:
         return verify_client_config(args.client, args.project, scope=args.scope)
     if args.command == "setup":
         command = [args.mcp_command] if args.mcp_command else None
-        if args.client:
-            clients = args.client
-        elif args.all:
-            clients = list(CLIENT_IDS)
-        else:
-            clients = detect_clients()
-            if not clients:
-                print(
-                    json.dumps(
-                        {
-                            "code": "no_clients_detected",
-                            "message": (
-                                "No MCP clients were detected; falling back to the default set: "
-                                + ", ".join(CLIENT_IDS[:4])
-                            ),
-                            "details": {"fallback_clients": list(CLIENT_IDS[:4])},
-                            "retryable": False,
-                            "traceback": None,
-                        },
-                        ensure_ascii=False,
-                        sort_keys=True,
-                        allow_nan=False,
-                    ),
-                    file=sys.stderr,
-                )
-                clients = list(CLIENT_IDS[:4])
+        clients = _setup_clients(args)
         results = []
         for client in clients:
             if args.print_only:

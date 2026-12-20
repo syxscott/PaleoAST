@@ -35,6 +35,8 @@ CLIENT_IDS = (
     "vscode",
     "claude-desktop",
 )
+DEFAULT_CLIENTS = ("claude-code", "codex", "workbuddy", "minimax-code")
+PROJECT_SCOPE_CLIENTS = ("claude-code", "codex", "cursor", "vscode")
 # WorkBuddy Code IDE has shipped under two directory names.  The newer
 # ``.codebuddy`` wins, but an existing ``.workbuddy`` install must keep
 # working, so detection looks at both.
