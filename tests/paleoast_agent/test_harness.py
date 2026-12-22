@@ -572,3 +572,54 @@ def test_render_vscode_merges_existing_servers_key(project: Path) -> None:
     assert data["servers"]["other"] == {"command": "other"}
     assert data["servers"]["paleoast"]["command"] == "paleoast-agent-mcp"
     assert "mcpServers" not in data
+
+
+def test_setup_human_output_is_plain_text(project: Path, home: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    from paleoast_agent.cli import main
+
+    assert main(["setup", "--project", str(project), "--client", "claude-code", "--scope", "project", "--human"]) == 0
+    out = capsys.readouterr().out
+    assert "wrote claude-code -> " in out
+    assert ".mcp.json" in out
+    assert "{" not in out
+
+
+def test_setup_without_human_still_emits_json(project: Path, home: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    from paleoast_agent.cli import main
+
+    assert main(["setup", "--project", str(project), "--client", "claude-code"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["client"] == "claude-code"
+    assert payload["written"] is True
+
+
+def test_setup_human_scope_skip_is_plain_text(project: Path, home: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    from paleoast_agent.cli import main
+
+    assert main(["setup", "--project", str(project), "--client", "workbuddy", "--scope", "project", "--human"]) == 2
+    captured = capsys.readouterr()
+    assert "{" not in captured.err
+    assert "do not support project scope" in captured.err
+
+
+def test_human_error_goes_to_stderr(home: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    from paleoast_agent.cli import main
+
+    missing = tmp_path / "missing"
+    assert main(["setup", "--project", str(missing), "--human"]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.startswith("error: invalid_project:")
+
+
+def test_doctor_and_verify_client_human_output(project: Path, home: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    from paleoast_agent.cli import main
+
+    assert main(["doctor", "--project", str(project), "--human"]) == 0
+    doctor_out = capsys.readouterr().out
+    assert "healthy:" in doctor_out
+    assert "{" not in doctor_out
+
+    assert main(["verify-client", "--client", "claude-code", "--project", str(project), "--human"]) == 0
+    verify_out = capsys.readouterr()
+    assert verify_out.out.startswith("failed claude-code: client_entry_missing: No paleoast entry")

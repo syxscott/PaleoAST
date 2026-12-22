@@ -98,3 +98,79 @@ def test_codex_plugin_package_is_complete() -> None:
     assert manifest["name"] == "paleoast"
     assert manifest["skills"] == "./skills/"
     assert manifest["mcpServers"] == "./config.toml"
+
+
+ALL_CLIENTS = (
+    "claude-code",
+    "codex",
+    "cursor",
+    "vscode",
+    "claude-desktop",
+    "workbuddy",
+    "minimax-code",
+)
+
+
+def test_index_is_a_decision_table_not_a_tutorial() -> None:
+    text = (REPO_ROOT / "docs" / "harnesses.md").read_text(encoding="utf-8")
+
+    assert "Project scope" in text
+    assert "harness-errors.md" in text
+    for client in ALL_CLIENTS:
+        assert f"harnesses/{client}.md" in text, client
+
+    # The index must link to the five-step guides instead of repeating them.
+    assert "## 1. Install" not in text
+    assert "## 2. Configure" not in text
+    assert text.count("## ") <= 12
+
+
+def test_every_guide_has_a_chinese_summary_and_error_link() -> None:
+    docs = REPO_ROOT / "docs" / "harnesses"
+    for client in ALL_CLIENTS:
+        path = docs / f"{client}.md"
+        text = path.read_text(encoding="utf-8")
+        assert "中文速览" in text, path
+        assert "harness-errors.md" in text, path
+        assert "## 5. Troubleshooting" in text, path
+
+
+def test_error_codes_cover_setup_and_project_failures() -> None:
+    text = (REPO_ROOT / "docs" / "harness-errors.md").read_text(encoding="utf-8")
+
+    for code in (
+        "invalid_client",
+        "invalid_scope",
+        "invalid_config",
+        "client_entry_missing",
+        "no_clients_detected",
+        "scope_skipped",
+        "project_not_found",
+        "project_required",
+        "project_creation_disabled",
+        "bridge_unavailable",
+        "approval_required",
+        "stale_approval",
+        "job_not_found",
+        "analysis_not_found",
+        "invalid_json",
+        "insufficient_scope",
+    ):
+        assert f"`{code}`" in text, code
+
+
+def test_harness_readme_covers_every_client() -> None:
+    text = (HARNESS / "README.md").read_text(encoding="utf-8")
+
+    for name in (
+        "Claude Code",
+        "Codex",
+        "Cursor",
+        "VS Code",
+        "Claude Desktop",
+        "WorkBuddy",
+        "MiniMax Code",
+    ):
+        assert name in text, name
+    assert "Plugin packages" in text
+    assert "docs/harness-errors.md" in text

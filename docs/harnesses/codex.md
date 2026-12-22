@@ -1,5 +1,11 @@
 # Codex
 
+> **中文速览** · 配置：`<project>/.codex/config.toml`（项目级）或 `~/.codex/config.toml`（用户级）。
+> 生成：``paleoast-agent setup --project <项目> --client codex --scope project``。
+> 验证：`codex mcp list`。
+> 第一条提示词：Inspect the PaleoAST project, describe the PCA parameters, run it with seed 42, and show the compact result. Do not request patch approval yet.
+> 正文为英文；错误码见 [harness-errors.md](harness-errors.md)。
+
 ## 1. Install
 
     python -m pip install ".[agent]"

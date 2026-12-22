@@ -5,6 +5,7 @@ import json
 import os
 import sys
 import time
+from collections.abc import Callable
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any
@@ -250,6 +251,7 @@ def build_parser() -> argparse.ArgumentParser:
     setup.add_argument("--dry-run", action="store_true", help="Print the result without writing")
     setup.add_argument("--print", dest="print_only", action="store_true", help="Print config text only")
     setup.add_argument("--verify", action="store_true", help="Verify the MCP handshake after writing the config")
+    setup.add_argument("--human", action="store_true", help="Print one summary line per client instead of JSON")
     setup.add_argument(
         "--config-path",
         type=Path,
@@ -261,6 +263,7 @@ def build_parser() -> argparse.ArgumentParser:
     doctor_parser.add_argument("--project", type=Path, help="Optional project root to validate")
     doctor_parser.add_argument("--client", action="append", choices=CLIENT_IDS, help="Limit client checks")
     doctor_parser.add_argument("--strict", action="store_true", help="Exit non-zero when a configuration check fails")
+    doctor_parser.add_argument("--human", action="store_true", help="Print one line per check instead of JSON")
     doctor_parser.add_argument("--verify", action="store_true", help="Perform live MCP and Bridge checks")
     doctor_parser.add_argument(
         "--config-path",
@@ -275,6 +278,7 @@ def build_parser() -> argparse.ArgumentParser:
     verify_client_parser.add_argument("--client", required=True, choices=CLIENT_IDS, help="Client whose config to read")
     verify_client_parser.add_argument("--project", type=Path, required=True, help="PaleoAST project root")
     verify_client_parser.add_argument("--scope", choices=("user", "project"), default="user", help="Config scope")
+    verify_client_parser.add_argument("--human", action="store_true", help="Print one summary line instead of JSON")
     return parser
 
 
@@ -505,42 +509,31 @@ def _setup_clients(args: argparse.Namespace) -> list[str]:
     else:
         clients = detect_clients()
         if not clients:
-            print(
-                json.dumps(
-                    {
-                        "code": "no_clients_detected",
-                        "message": (
-                            "No MCP clients were detected; falling back to the default set: "
-                            + ", ".join(DEFAULT_CLIENTS)
-                        ),
-                        "details": {"fallback_clients": list(DEFAULT_CLIENTS)},
-                        "retryable": False,
-                        "traceback": None,
-                    },
-                    ensure_ascii=False,
-                    sort_keys=True,
-                    allow_nan=False,
-                ),
-                file=sys.stderr,
+            _emit_notice(
+                {
+                    "code": "no_clients_detected",
+                    "message": (
+                        "No MCP clients were detected; falling back to the default set: " + ", ".join(DEFAULT_CLIENTS)
+                    ),
+                    "details": {"fallback_clients": list(DEFAULT_CLIENTS)},
+                    "retryable": False,
+                    "traceback": None,
+                },
+                args,
             )
             clients = list(DEFAULT_CLIENTS)
     if args.scope == "project":
         skipped = [client for client in clients if client not in PROJECT_SCOPE_CLIENTS]
         if skipped:
-            print(
-                json.dumps(
-                    {
-                        "code": "scope_skipped",
-                        "message": "These clients do not support project scope and were skipped: " + ", ".join(skipped),
-                        "details": {"clients": skipped},
-                        "retryable": False,
-                        "traceback": None,
-                    },
-                    ensure_ascii=False,
-                    sort_keys=True,
-                    allow_nan=False,
-                ),
-                file=sys.stderr,
+            _emit_notice(
+                {
+                    "code": "scope_skipped",
+                    "message": "These clients do not support project scope and were skipped: " + ", ".join(skipped),
+                    "details": {"clients": skipped},
+                    "retryable": False,
+                    "traceback": None,
+                },
+                args,
             )
         clients = [client for client in clients if client in PROJECT_SCOPE_CLIENTS]
         if not clients:
@@ -690,8 +683,18 @@ def _is_argument_error(code: str) -> bool:
     return code in _ARGUMENT_ERROR_CODES or code.endswith("_not_found")
 
 
-def _emit_error(error: dict[str, Any]) -> None:
+def _emit_error(error: dict[str, Any], *, human: bool = False) -> None:
+    if human:
+        print(f"error: {error.get('code', 'error')}: {error.get('message', '')}", file=sys.stderr)
+        return
     print(json.dumps(error, ensure_ascii=False, sort_keys=True, allow_nan=False), file=sys.stderr)
+
+
+def _emit_notice(payload: dict[str, Any], args: argparse.Namespace) -> None:
+    if getattr(args, "human", False):
+        print(str(payload.get("message", payload.get("code", ""))), file=sys.stderr)
+        return
+    print(json.dumps(payload, ensure_ascii=False, sort_keys=True, allow_nan=False), file=sys.stderr)
 
 
 def _require_existing_project_root(args: argparse.Namespace) -> None:
@@ -706,7 +709,60 @@ def _require_existing_project_root(args: argparse.Namespace) -> None:
         raise AgentError("project_not_found", f"Project root does not exist: {root}")
 
 
+def _human_setup(result: Any) -> list[str]:
+    items = result.get("results") if isinstance(result, dict) and "results" in result else [result]
+    return [
+        f"{'wrote' if item.get('written') else 'unchanged'} {item.get('client')} -> {item.get('path')}"
+        for item in items
+    ]
+
+
+def _human_doctor(result: Any) -> list[str]:
+    lines = [
+        f"{'ok  ' if check.get('ok') else 'FAIL'} {check.get('name')}: {check.get('detail', '')}"
+        for check in result.get("checks", [])
+    ]
+    lines.append("healthy: " + ("yes" if result.get("healthy") else "no"))
+    return lines
+
+
+def _human_verify(result: Any) -> list[str]:
+    client = result["client"]
+    if result.get("verified"):
+        tools = result.get("tools") or []
+        return [f"verified {client}: {len(tools)} tools (server {result.get('server_version')})"]
+    error = result.get("error")
+    if isinstance(error, dict):
+        error = f"{error.get('code', 'error')}: {error.get('message', '')}"
+    return [f"failed {client}: {error}"]
+
+
+# Every command that accepts --human must register a renderer here. A missing
+# entry fails loudly instead of printing a raw dict; the contract test asserts
+# the registry matches the parsers.
+HUMAN_RENDERERS: dict[str, Callable[[Any], list[str]]] = {
+    "setup": _human_setup,
+    "doctor": _human_doctor,
+    "verify-client": _human_verify,
+}
+
+
+def _human_summary(args: argparse.Namespace, result: Any) -> str:
+    renderer = HUMAN_RENDERERS.get(args.command)
+    if renderer is None:
+        raise KeyError(f"no human renderer registered for command: {args.command}")
+    return "\n".join(renderer(result))
+
+
+def _print_result(args: argparse.Namespace, result: Any) -> None:
+    if getattr(args, "human", False):
+        print(_human_summary(args, result))
+        return
+    print(json.dumps(result, ensure_ascii=False, sort_keys=True, allow_nan=False))
+
+
 def main(argv: list[str] | None = None) -> int:
+    args: argparse.Namespace | None = None
     try:
         arguments = list(sys.argv[1:] if argv is None else argv)
         if arguments in (["--version"], ["-V"]):
@@ -734,20 +790,24 @@ def main(argv: list[str] | None = None) -> int:
             and args.strict
             and not all(item.get("ok", False) for item in result.get("checks", []) if not item.get("readiness", False))
         ):
-            print(json.dumps(result, ensure_ascii=False, sort_keys=True, allow_nan=False))
+            _print_result(args, result)
             return 1
-        print(json.dumps(result, ensure_ascii=False, sort_keys=True, allow_nan=False))
+        _print_result(args, result)
         return 0
     except AgentError as exc:
-        _emit_error(exc.to_dict())
+        _emit_error(exc.to_dict(), human=bool(args is not None and getattr(args, "human", False)))
         return 2 if _is_argument_error(exc.code) else 1
     except ValueError as exc:
         _emit_error(
-            {"code": "invalid_arguments", "message": str(exc), "details": {}, "retryable": False, "traceback": None}
+            {"code": "invalid_arguments", "message": str(exc), "details": {}, "retryable": False, "traceback": None},
+            human=bool(args is not None and getattr(args, "human", False)),
         )
         return 2
     except Exception as exc:
-        _emit_error({"code": "tool_error", "message": str(exc), "details": {}, "retryable": False, "traceback": None})
+        _emit_error(
+            {"code": "tool_error", "message": str(exc), "details": {}, "retryable": False, "traceback": None},
+            human=bool(args is not None and getattr(args, "human", False)),
+        )
         return 1
 
 

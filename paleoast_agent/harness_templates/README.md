@@ -1,20 +1,30 @@
 # Harness configuration
 
-Ready-to-adapt MCP client configuration for the four supported harnesses.
-The server is the same in every case; only the config file location and
-wrapper differ.
+Ready-to-adapt MCP client configuration for all seven supported clients. The
+server is the same in every case; only the config file location and the wrapper
+differ.
 
-| Harness | Config file | Scope | Template |
+| Client | Config file | Scope | Template |
 |---|---|---|---|
-| Claude Code | `.mcp.json` or `~/.claude.json` | project or user | `claude-code/.mcp.json` |
-| Codex | `~/.codex/config.toml` or `<project>/.codex/config.toml` | user or project | `codex/config.toml` |
-| WorkBuddy Code IDE | `%USERPROFILE%\.codebuddy\mcp.json` | user only | `workbuddy/mcp.json` |
-| MiniMax Code | `%USERPROFILE%\.minimax\mcp.json` | user only | `minimax-code/mcp.json` |
+| Claude Code | `<project>/.mcp.json` or `~/.claude.json` | project or user | `claude-code/` |
+| Codex | `<project>/.codex/config.toml` or `~/.codex/config.toml` | project or user | `codex/` |
+| Cursor | `<project>/.cursor/mcp.json` or `~/.cursor/mcp.json` | project or user | — (generate) |
+| VS Code | `<project>/.vscode/mcp.json` (`servers` key) or the user profile | project or user | — (generate) |
+| Claude Desktop | `claude_desktop_config.json` | user only | — (generate) |
+| WorkBuddy Code IDE | `%USERPROFILE%\.codebuddy\mcp.json` | user only | `workbuddy/` |
+| MiniMax Code | `%USERPROFILE%\.minimax\mcp.json` | user only | `minimax-code/` |
 
 ## Generate the config
 
 ```bash
-paleoast-agent setup --project /path/to/exported-project --client claude-code
+paleoast-agent setup --project /path/to/exported-project
+```
+
+That detects the installed clients and writes only those entries. To be
+explicit:
+
+```bash
+paleoast-agent setup --project /path/to/exported-project --client claude-code --scope project
 paleoast-agent setup --project /path/to/exported-project --client codex --scope project
 paleoast-agent setup --project /path/to/exported-project --client workbuddy
 paleoast-agent setup --project /path/to/exported-project --client minimax-code
@@ -29,6 +39,22 @@ Check the installation and every client entry:
 ```bash
 paleoast-agent doctor --project /path/to/exported-project
 ```
+
+## Plugin packages
+
+These directories are installable packages, not just templates:
+
+- `claude-code/` — `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`,
+  `.mcp.json`, the `paleoast` skill, and two slash commands
+  (`/paleoast-analyze`, `/paleoast-approve`).
+- `codex/` — `.codex-plugin/plugin.json`, `config.toml`, and the `paleoast` skill.
+- `minimax-code/` — `.minimax-plugin/plugin.json`, `paleoast.mcp.json`,
+  `mcp.json`, the skill, and an icon.
+- `workbuddy/` — `mcp.json` and the `paleoast` skill with its `config.yaml`.
+
+None of them bundle the Python runtime. Replace the placeholder project path
+before publishing, and see `docs/registry-publishing.md` before submitting a
+plugin or server to a public marketplace or registry.
 
 ## Approval loop
 
@@ -45,7 +71,7 @@ project changed.
 ## Read-only sessions
 
 Start the server with `--read-only` to expose only tools whose
-`readOnlyHint` is true. This is useful for a analysis-only session and for
+`readOnlyHint` is true. This is useful for an analysis-only session and for
 clients that warn about too many tools.
 
 ```bash
@@ -62,3 +88,9 @@ paleoast-agent-mcp --project /path/to/project --read-only
 - The templates use `paleoast-agent-mcp` from PATH. In a frozen distribution
   that is not on PATH, replace it with the absolute path to
   `paleoast-agent-mcp.exe`.
+
+## Where to go next
+
+- Five-step guides: `docs/harnesses.md`
+- Error codes: `docs/harness-errors.md`
+- Protocol and security model: `docs/agent-integration.md`

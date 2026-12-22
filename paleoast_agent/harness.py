@@ -19,7 +19,7 @@ import shutil
 import sys
 import tomllib
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 
 from .bridge_client import BridgeClient
 from .errors import AgentError
@@ -325,10 +325,21 @@ def _command_available(argv: list[str]) -> bool:
         return False
 
 
-def _verify_error(code: str, message: str) -> dict[str, Any]:
+class VerifyResult(TypedDict):
+    """The envelope every verify helper returns, success or failure."""
+
+    client: str
+    verified: bool
+    tools: list[str]
+    server_version: str | None
+    error: dict[str, str] | None
+
+
+def _verify_error(client: str, code: str, message: str) -> VerifyResult:
     """Build the failure envelope shared by every verify helper."""
 
     return {
+        "client": client,
         "verified": False,
         "tools": [],
         "server_version": None,
@@ -336,7 +347,7 @@ def _verify_error(code: str, message: str) -> dict[str, Any]:
     }
 
 
-async def _handshake(argv: list[str], timeout_s: float) -> dict[str, Any]:
+async def _handshake(argv: list[str], timeout_s: float, client: str) -> VerifyResult:
     """Run initialize, list_tools and project_inspect over a stdio server."""
 
     from mcp import ClientSession
@@ -344,7 +355,7 @@ async def _handshake(argv: list[str], timeout_s: float) -> dict[str, Any]:
 
     parameters = StdioServerParameters(command=argv[0], args=argv[1:])
 
-    async def _run() -> dict[str, Any]:
+    async def _run() -> VerifyResult:
         # Parenthesized context managers keep both ends of the stdio pipe open
         # for the whole handshake; they close in reverse order on exit.
         async with (
@@ -359,6 +370,7 @@ async def _handshake(argv: list[str], timeout_s: float) -> dict[str, Any]:
             if "project_inspect" in names:
                 await session.call_tool("project_inspect", {})
             return {
+                "client": client,
                 "verified": True,
                 "tools": names,
                 "server_version": server_version,
@@ -374,14 +386,14 @@ def verify_client(
     *,
     command: list[str] | None = None,
     timeout_s: float = 30.0,
-) -> dict[str, Any]:
+) -> VerifyResult:
     """Start the MCP server and prove it can initialize and list tools."""
 
     if client not in CLIENT_IDS:
         raise AgentError("invalid_client", f"Unknown MCP client: {client}")
     root = Path(project_root).resolve()
     if not (root / "project.json").is_file():
-        return _verify_error("invalid_project", f"Not a PaleoAST project: {root}")
+        return _verify_error(client, "invalid_project", f"Not a PaleoAST project: {root}")
     argv = list(command or resolve_mcp_command())
     # A command read back from a client config already carries --project; do
     # not append a second one when the caller supplied it.
@@ -389,28 +401,31 @@ def verify_client(
         argv = [*argv, "--project", str(root)]
     if not _command_available(argv):
         return _verify_error(
+            client,
             "verify_command_not_found",
             f"MCP server command is not available: {' '.join(argv)}",
         )
     try:
-        return asyncio.run(_handshake(argv, timeout_s))
+        return asyncio.run(_handshake(argv, timeout_s, client))
     except TimeoutError:
         return _verify_error(
+            client,
             "verify_timeout",
             f"MCP handshake did not finish within {timeout_s} seconds",
         )
     except AgentError as exc:
-        return _verify_error(exc.code, exc.message)
+        return _verify_error(client, exc.code, exc.message)
     except ModuleNotFoundError as exc:
         missing = exc.name or ""
         if missing == "mcp" or missing.startswith("mcp."):
             return _verify_error(
+                client,
                 "mcp_not_installed",
                 f"MCP support is not installed (missing module: {missing})",
             )
-        return _verify_error("verify_failed", f"ModuleNotFoundError: {missing or type(exc).__name__}")
+        return _verify_error(client, "verify_failed", f"ModuleNotFoundError: {missing or type(exc).__name__}")
     except Exception as exc:
-        return _verify_error("verify_failed", f"{type(exc).__name__}: {exc}")
+        return _verify_error(client, "verify_failed", f"{type(exc).__name__}: {exc}")
 
 
 def _client_entry(client: str, path: Path) -> tuple[str, list[str]] | None:
@@ -453,7 +468,7 @@ def verify_client_config(
     project_root: Path | str,
     *,
     scope: str = "user",
-) -> dict[str, Any]:
+) -> VerifyResult:
     """Verify the client's own config entry end to end."""
 
     root = Path(project_root).resolve()
@@ -461,6 +476,7 @@ def verify_client_config(
     entry = _client_entry(client, path)
     if entry is None:
         return _verify_error(
+            client,
             "client_entry_missing",
             f"No {SERVER_NAME} entry in {client} config: {path}",
         )

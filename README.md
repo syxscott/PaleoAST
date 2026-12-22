@@ -115,32 +115,40 @@ paleoast-agent-mcp --project /path/to/exported-project
 ```
 
 Connect Claude Code, Codex, Cursor, VS Code, Claude Desktop, WorkBuddy Code
-IDE, or MiniMax Code:
-
-| Client | Quick start | Config |
-|---|---|---|
-| Claude Code | [guide](docs/harnesses/claude-code.md) | .mcp.json / ~/.claude.json |
-| Codex | [guide](docs/harnesses/codex.md) | ~/.codex/config.toml |
-| Cursor | [guide](docs/harnesses/cursor.md) | ~/.cursor/mcp.json |
-| VS Code | [guide](docs/harnesses/vscode.md) | .vscode/mcp.json (servers key) |
-| Claude Desktop | [guide](docs/harnesses/claude-desktop.md) | claude_desktop_config.json |
-| WorkBuddy | [guide](docs/harnesses/workbuddy.md) | ~/.codebuddy/mcp.json |
-| MiniMax Code | [guide](docs/harnesses/minimax-code.md) | ~/.minimax/mcp.json |
+IDE, or MiniMax Code. One command writes the config for the clients you
+actually have installed:
 
 ```bash
-paleoast-agent setup --project /path/to/project          # detect installed clients
-paleoast-agent setup --all --project /path/to/project    # configure every client
+paleoast-agent setup --project /path/to/project
+# detected 3 clients -> wrote claude-code, cursor, vscode
+```
+
+| Client | Project scope | Config |
+|---|---|---|
+| Claude Code | yes | `<project>/.mcp.json` or `~/.claude.json` |
+| Codex | yes | `<project>/.codex/config.toml` or `~/.codex/config.toml` |
+| Cursor | yes | `<project>/.cursor/mcp.json` or `~/.cursor/mcp.json` |
+| VS Code | yes | `<project>/.vscode/mcp.json` (`servers` key) |
+| Claude Desktop | no — user only | `claude_desktop_config.json` |
+| WorkBuddy | no — user only | `~/.codebuddy/mcp.json` |
+| MiniMax Code | no — user only | `~/.minimax/mcp.json` |
+
+`--all` configures every client, `--client <id>` picks one, and
+`--scope project` writes into the project directory instead of the user
+profile. Then check the result:
+
+```bash
 paleoast-agent doctor --project /path/to/project
 ```
 
-Ready-to-adapt configs, skills, and plugin packages live in
-[`harness/`](harness/README.md); the step-by-step guide is
-[`docs/harnesses.md`](docs/harnesses.md). The full protocol, project layout,
-and security model are in [`docs/agent-integration.md`](docs/agent-integration.md).
-
-Plugin packages for Claude Code and Codex are included under
-`harness/claude-code` and `harness/codex`; publishing them to a marketplace
-requires an explicit release decision (see `docs/registry-publishing.md`).
+Five-step guides per client are in [`docs/harnesses/`](docs/harnesses.md)
+(English body, Chinese summary at the top of each page). Error codes and their
+fixes are in [`docs/harness-errors.md`](docs/harness-errors.md). Ready-to-adapt
+configs, skills, and plugin packages live in [`harness/`](harness/README.md);
+the protocol, project layout, and security model are in
+[`docs/agent-integration.md`](docs/agent-integration.md). Publishing the
+Claude Code or Codex plugin to a marketplace requires an explicit release
+decision (see [`docs/registry-publishing.md`](docs/registry-publishing.md)).
 
 A project exported from the GUI is bound automatically. For a project created
 by the CLI or MCP, choose **File > Connect Agent Project...** before asking the

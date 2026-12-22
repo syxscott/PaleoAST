@@ -1,5 +1,11 @@
 # MiniMax Code
 
+> **中文速览** · 配置：`~/.minimax/mcp.json`（仅用户级）。
+> 生成：``paleoast-agent setup --project <项目> --client minimax-code``。
+> 验证：`mcode mcp list --human`。
+> 第一条提示词：检查 PaleoAST 项目，列出可用分析，用 seed 42 跑一次 PCA，先不要申请补丁。
+> 正文为英文；错误码见 [harness-errors.md](harness-errors.md)。
+
 ## 1. Install
 
     python -m pip install ".[agent]"
