@@ -64,20 +64,29 @@ def test_human_renderer_registry_matches_the_parsers() -> None:
     assert with_human == set(cli.HUMAN_RENDERERS)
 
 
+# (extra args, expected exit code or None, whether config JSON is allowed)
 HUMAN_CASES = (
-    pytest.param(["setup", "--client", "claude-code", "--scope", "project"], 0, id="setup-ok"),
-    pytest.param(["setup", "--client", "workbuddy", "--scope", "project"], 2, id="setup-skip"),
-    pytest.param(["doctor"], 0, id="doctor-ok"),
+    pytest.param(["setup", "--client", "claude-code", "--scope", "project"], 0, False, id="setup-ok"),
+    pytest.param(["setup", "--client", "workbuddy", "--scope", "project"], 2, False, id="setup-skip"),
+    # --print exists to emit the config text, which is JSON by design.
+    pytest.param(["setup", "--client", "claude-code", "--print"], 0, True, id="setup-print"),
+    pytest.param(["setup", "--client", "claude-code", "--dry-run"], 0, False, id="setup-dry-run"),
+    pytest.param(["doctor"], 0, False, id="doctor-ok"),
     # --strict may exit 0 or 1 depending on the machine's Bridge state; only
     # the output format is asserted here.
-    pytest.param(["doctor", "--strict"], None, id="doctor-strict"),
-    pytest.param(["verify-client", "--client", "claude-code"], 0, id="verify-missing-entry"),
+    pytest.param(["doctor", "--strict"], None, False, id="doctor-strict"),
+    pytest.param(["verify-client", "--client", "claude-code"], 0, False, id="verify-missing-entry"),
 )
 
 
-@pytest.mark.parametrize(("extra", "expected"), HUMAN_CASES)
+@pytest.mark.parametrize(("extra", "expected", "allow_json"), HUMAN_CASES)
 def test_human_output_is_plain_text(
-    project: Path, home: Path, capsys: pytest.CaptureFixture[str], extra: list[str], expected: int | None
+    project: Path,
+    home: Path,
+    capsys: pytest.CaptureFixture[str],
+    extra: list[str],
+    expected: int | None,
+    allow_json: bool,
 ) -> None:
     argv = [*extra, "--project", str(project), "--human"]
     code = cli.main(argv)
@@ -86,9 +95,10 @@ def test_human_output_is_plain_text(
 
     captured = capsys.readouterr()
     for stream in (captured.out, captured.err):
-        assert "{" not in stream, stream
         assert "None" not in stream, stream
         assert "{'" not in stream, stream
+        if not allow_json:
+            assert "{" not in stream, stream
 
 
 @pytest.mark.parametrize(

@@ -711,10 +711,16 @@ def _require_existing_project_root(args: argparse.Namespace) -> None:
 
 def _human_setup(result: Any) -> list[str]:
     items = result.get("results") if isinstance(result, dict) and "results" in result else [result]
-    return [
-        f"{'wrote' if item.get('written') else 'unchanged'} {item.get('client')} -> {item.get('path')}"
-        for item in items
-    ]
+    lines: list[str] = []
+    for item in items:
+        # --print returns the rendered config instead of a written path.
+        if "content" in item:
+            lines.append(f"config {item.get('client')}:")
+            lines.extend(f"  {line}" for line in str(item["content"]).splitlines())
+            continue
+        action = "wrote" if item.get("written") else "unchanged"
+        lines.append(f"{action} {item.get('client')} -> {item.get('path')}")
+    return lines
 
 
 def _human_doctor(result: Any) -> list[str]:
