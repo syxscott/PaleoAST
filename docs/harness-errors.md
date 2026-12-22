@@ -51,6 +51,15 @@ default JSON; `--human` is for reading in a terminal.
 `client_entry_missing` is almost always "setup was never run for this
 client", not a broken install.
 
+## verify-client
+
+| Code | Meaning | Fix |
+|---|---|---|
+| `verify_command_not_found` | The MCP server command in the client config is not executable. | Use an absolute path to `paleoast-agent-mcp`. |
+| `verify_timeout` | The handshake did not finish in the timeout. | Check the install, then raise the timeout. |
+| `mcp_not_installed` | The `mcp` package is missing from the interpreter. | `python -m pip install ".[agent]"` with the same Python. |
+| `verify_failed` | Any other handshake failure. | Read the message; it names the exception. |
+
 ## Project
 
 | Code | Meaning | Fix |
