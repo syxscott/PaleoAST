@@ -64,6 +64,15 @@ def test_human_renderer_registry_matches_the_parsers() -> None:
     assert with_human == set(cli.HUMAN_RENDERERS)
 
 
+def test_missing_renderer_fails_loudly(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A command that accepts --human but has no renderer must not print a raw
+    # dict; the registry lookup raises instead.
+    monkeypatch.delitem(cli.HUMAN_RENDERERS, "doctor")
+    args = cli.build_parser().parse_args(["doctor", "--human"])
+    with pytest.raises(KeyError, match="no human renderer"):
+        cli._human_summary(args, {"checks": [], "healthy": True})
+
+
 # (extra args, expected exit code or None, whether config JSON is allowed)
 HUMAN_CASES = (
     pytest.param(["setup", "--client", "claude-code", "--scope", "project"], 0, False, id="setup-ok"),
@@ -124,6 +133,16 @@ def test_verify_result_always_names_the_client(project: Path, home: Path) -> Non
     assert result["client"] == "claude-code"
     assert result["verified"] is False
     assert result["error"] is not None
+
+
+def test_verify_client_failure_still_exits_zero(project: Path, home: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    # verify-client reports failure in the payload, not the exit code; scripts
+    # must read "verified". Keep this pinned so the contract cannot drift.
+    assert cli.main(["verify-client", "--client", "claude-code", "--project", str(project)]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["verified"] is False
+    assert payload["client"] == "claude-code"
+    assert payload["error"]["code"] == "client_entry_missing"
 
 
 def test_errors_go_to_stderr(project: Path, home: Path, capsys: pytest.CaptureFixture[str]) -> None:

@@ -120,7 +120,8 @@ actually have installed:
 
 ```bash
 paleoast-agent setup --project /path/to/project
-# detected 3 clients -> wrote claude-code, cursor, vscode
+# wrote claude-code -> /path/to/project/.mcp.json
+# wrote cursor -> /home/you/.cursor/mcp.json
 ```
 
 | Client | Project scope | Config |

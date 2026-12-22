@@ -10,6 +10,9 @@ two layers that must not drift:
 
 - **Default: one JSON object.** Success on stdout, errors and skip notices on
   stderr. Exit codes: `0` ok, `1` runtime failure, `2` argument error.
+  Exception: `verify-client` returns `0` even when the handshake fails; the
+  failure is reported as `{"verified": false, "error": {...}}`. Scripts must
+  read `verified`, not the exit code.
 - **`--human`: plain text, same exit codes.** One line per item, no braces.
 
 When you add a command that accepts `--human`:

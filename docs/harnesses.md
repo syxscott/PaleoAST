@@ -30,12 +30,13 @@ VS Code, Claude Desktop, WorkBuddy Code IDE, and MiniMax Code.
 paleoast-agent setup --project ./my-project
 ```
 
-它探测你机器上装了的客户端，只给这些客户端写配置。多个客户端时输出：
+它探测你机器上装了的客户端，只给这些客户端写配置。多个客户端时输出
+`{"results": [...]}`，每项含 `client`、`entry`、`path`、`written`（下面节选）：
 
 ```json
 {"results": [
-  {"client": "claude-code", "written": true, "path": ".mcp.json"},
-  {"client": "cursor", "written": true, "path": "~/.cursor/mcp.json"}
+  {"client": "claude-code", "written": true, "path": "/path/to/project/.mcp.json"},
+  {"client": "cursor", "written": true, "path": "/home/you/.cursor/mcp.json"}
 ]}
 ```
 
