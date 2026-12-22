@@ -1,7 +1,7 @@
 # Cursor
 
 > **中文速览** · 配置：`<project>/.cursor/mcp.json`（项目级）或 `~/.cursor/mcp.json`（用户级）。
-> 生成：``paleoast-agent setup --project <项目> --client cursor --scope project``。
+> 生成：`paleoast-agent setup --project <项目> --client cursor --scope project`。
 > 验证：Cursor Settings > MCP，或 `paleoast-agent doctor`。
 > 第一条提示词：Inspect the PaleoAST project, list the available analyses, and run PCA with seed 42. Do not apply any patch until I approve it.
 > 正文为英文；错误码见 [harness-errors.md](harness-errors.md)。
