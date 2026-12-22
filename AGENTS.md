@@ -42,6 +42,16 @@ fields instead.
 - `tests/paleoast_agent/test_harness_assets.py` enforces the structure above.
   If you add a client, update the table, the guide, the Chinese summary, and
   the test list in the same commit.
+- `harness/` is the source tree; `paleoast_agent/harness_templates/` is a
+  byte-for-byte copy that ships in the wheel. After any change under `harness/`:
+
+  ```bash
+  python -B scripts/collect_harness.py --destination paleoast_agent/harness_templates
+  ```
+
+  `test_packaging.py` fails until they match. Do not use
+  `scripts/render_harness_templates.py` for this: it substitutes a real project
+  path and is only for release builds (`build/` is gitignored).
 
 ## Verification
 
