@@ -609,7 +609,9 @@ def test_human_error_goes_to_stderr(home: Path, tmp_path: Path, capsys: pytest.C
     assert main(["setup", "--project", str(missing), "--human"]) == 2
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert captured.err.startswith("error: invalid_project:")
+    # stderr may also carry a no_clients_detected notice before the error, so
+    # assert the error line itself rather than the first line.
+    assert "error: invalid_project:" in captured.err.splitlines()[-1]
 
 
 def test_doctor_and_verify_client_human_output(project: Path, home: Path, capsys: pytest.CaptureFixture[str]) -> None:
